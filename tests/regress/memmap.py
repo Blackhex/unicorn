@@ -97,8 +97,9 @@ class MemMap(regress.RegressTest):
             self.assertEqual(x64_engine.reg_read(UC_X86_REG_RIP), 0x1007)
             with self.assertRaises(UcError) as failure:
                 arm_engine.emu_start(0x1004, 0x1008, count=1)
-            # A72 backend signals invalid cross-ISA code via exception, not UC_ERR_INSN_INVALID
-            self.assertIn(failure.exception.errno, (UC_ERR_INSN_INVALID, UC_ERR_EXCEPTION))
+            # Exact oracle: A72 backend signals invalid cross-ISA code (x64 NOP/int3 bytes) 
+            # as UC_ERR_EXCEPTION (reserved instruction). Capstone-verified bytes at 0x1004.
+            self.assertEqual(failure.exception.errno, UC_ERR_EXCEPTION)
         finally:
             for engine in (arm_engine, x64_engine):
                 engine.mem_unmap(0x1000, 0x1000)

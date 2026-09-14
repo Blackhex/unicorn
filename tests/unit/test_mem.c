@@ -147,6 +147,97 @@ static void test_mem_protect_map_ptr(void)
     free(data1);
 }
 
+static void test_mixed_engine_shared_memory(void)
+{
+    uc_engine *arm_engine = NULL;
+    uc_engine *x64_engine = NULL;
+    uint8_t *backing = calloc(1, 0x2000);
+    uint8_t *replacement = NULL;
+    uint64_t data_address = 0x2000;
+    uint64_t value = 0x11223344;
+    uint32_t actual = 0;
+    const uint8_t arm_store[] = {0x01, 0x00, 0x00, 0xb9};
+    const uint8_t x64_increment[] = {0xff, 0x01};
+    uc_err status;
+
+    TEST_ASSERT(backing != NULL);
+    status = uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &arm_engine);
+    if (status != UC_ERR_OK) {
+        TEST_CHECK(status == UC_ERR_OK);
+        free(backing);
+        return;
+    }
+    status = uc_open(UC_ARCH_X86, UC_MODE_64, &x64_engine);
+    if (status != UC_ERR_OK) {
+        TEST_CHECK(status == UC_ERR_OK);
+        OK(uc_close(arm_engine));
+        free(backing);
+        return;
+    }
+    OK(uc_ctl_set_cpu_model(arm_engine, UC_CPU_ARM64_A72));
+    OK(uc_mem_map_ptr(arm_engine, 0x1000, 0x2000, UC_PROT_ALL, backing));
+    OK(uc_mem_map_ptr(x64_engine, 0x1000, 0x2000, UC_PROT_ALL, backing));
+    OK(uc_mem_write(arm_engine, 0x1000, arm_store, sizeof(arm_store)));
+    OK(uc_mem_write(x64_engine, 0x1100, x64_increment, sizeof(x64_increment)));
+    OK(uc_reg_write(arm_engine, UC_ARM64_REG_X0, &data_address));
+    OK(uc_reg_write(arm_engine, UC_ARM64_REG_X1, &value));
+    OK(uc_reg_write(x64_engine, UC_X86_REG_RCX, &data_address));
+    OK(uc_emu_start(arm_engine, 0x1000, 0x1004, 0, 1));
+    OK(uc_mem_read(x64_engine, data_address, &actual, sizeof(actual)));
+    TEST_CHECK(LEINT32(actual) == 0x11223344);
+    OK(uc_emu_start(x64_engine, 0x1100, 0x1102, 0, 1));
+    OK(uc_mem_read(arm_engine, data_address, &actual, sizeof(actual)));
+    TEST_CHECK(LEINT32(actual) == 0x11223345);
+
+    OK(uc_mem_protect(arm_engine, data_address, 0x1000, UC_PROT_READ));
+    OK(uc_mem_protect(x64_engine, data_address, 0x1000, UC_PROT_READ));
+    uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(arm_engine, 0x1000, 0x1004, 0, 1));
+    uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(x64_engine, 0x1100, 0x1102, 0, 1));
+    OK(uc_mem_unmap(arm_engine, data_address, 0x1000));
+    OK(uc_mem_unmap(x64_engine, data_address, 0x1000));
+    uc_assert_err(UC_ERR_READ_UNMAPPED, uc_mem_read(arm_engine, data_address, &actual, sizeof(actual)));
+    uc_assert_err(UC_ERR_READ_UNMAPPED, uc_mem_read(x64_engine, data_address, &actual, sizeof(actual)));
+
+    replacement = calloc(1, 0x1000);
+    if (replacement == NULL) {
+        TEST_CHECK(replacement != NULL);
+        OK(uc_close(x64_engine));
+        OK(uc_close(arm_engine));
+        free(backing);
+        return;
+    }
+    OK(uc_mem_map_ptr(arm_engine, data_address, 0x1000, UC_PROT_ALL, replacement));
+    OK(uc_mem_map_ptr(x64_engine, data_address, 0x1000, UC_PROT_ALL, replacement));
+    value = 0x55667788;
+    OK(uc_mem_write(arm_engine, data_address, &value, 4));
+    OK(uc_mem_read(x64_engine, data_address, &actual, 4));
+    TEST_CHECK(LEINT32(actual) == 0x55667788);
+    memcpy(&actual, backing + 0x1000, 4);
+    TEST_CHECK(LEINT32(actual) == 0x11223345);
+    OK(uc_emu_start(arm_engine, 0x1000, 0x1004, 0, 1));
+    {
+        uint64_t patch_address = 0x1000;
+        uint64_t replacement_instruction = 0xb9000002;
+        uint64_t replacement_value = 0x66778899;
+        const uint8_t patch_code[] = {0x89, 0x11};
+        OK(uc_mem_write(x64_engine, 0x1140, patch_code, sizeof(patch_code)));
+        OK(uc_reg_write(x64_engine, UC_X86_REG_RCX, &patch_address));
+        OK(uc_reg_write(x64_engine, UC_X86_REG_RDX, &replacement_instruction));
+        OK(uc_reg_write(arm_engine, UC_ARM64_REG_X2, &replacement_value));
+        OK(uc_emu_start(x64_engine, 0x1140, 0x1142, 0, 1));
+        OK(uc_ctl_remove_cache(arm_engine, 0x1000, 0x1004));
+        OK(uc_ctl_remove_cache(x64_engine, 0x1000, 0x1004));
+        OK(uc_emu_start(arm_engine, 0x1000, 0x1004, 0, 1));
+        OK(uc_mem_read(x64_engine, data_address, &actual, 4));
+        TEST_CHECK(LEINT32(actual) == 0x66778899);
+    }
+
+    OK(uc_close(x64_engine));
+    OK(uc_close(arm_engine));
+    free(replacement);
+    free(backing);
+}
+
 static void test_map_at_the_end(void)
 {
     uc_engine *uc;
@@ -595,6 +686,7 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_splitting_mem_unmap", test_splitting_mem_unmap},
              {"test_splitting_mmio_unmap", test_splitting_mmio_unmap},
              {"test_mem_protect_map_ptr", test_mem_protect_map_ptr},
+             {"test_mixed_engine_shared_memory", test_mixed_engine_shared_memory},
              {"test_map_at_the_end", test_map_at_the_end},
              {"test_map_wrap", test_map_wrap},
              {"test_map_big_memory", test_map_big_memory},

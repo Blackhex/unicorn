@@ -151,12 +151,14 @@ static void test_mixed_engine_shared_memory(void)
 {
     uc_engine *arm_engine = NULL;
     uc_engine *x64_engine = NULL;
+    uc_tb arm_tb;
     uint8_t *backing = calloc(1, 0x2000);
     uint8_t *replacement = NULL;
     uint64_t data_address = 0x2000;
     uint64_t value = 0x11223344;
     uint32_t actual = 0;
-    const uint8_t arm_store[] = {0x01, 0x00, 0x00, 0xb9};
+    // A trailing RET bounds the requested TB at two ARM64 instructions.
+    const uint8_t arm_store[] = {0x01, 0x00, 0x00, 0xb9, 0xc0, 0x03, 0x5f, 0xd6};
     const uint8_t x64_increment[] = {0xff, 0x01};
     uc_err status;
 
@@ -215,6 +217,11 @@ static void test_mixed_engine_shared_memory(void)
     memcpy(&actual, backing + 0x1000, 4);
     TEST_CHECK(LEINT32(actual) == 0x11223345);
     OK(uc_emu_start(arm_engine, 0x1000, 0x1004, 0, 1));
+    memset(&arm_tb, 0, sizeof(arm_tb));
+    OK(uc_ctl_request_cache(arm_engine, 0x1000, &arm_tb));
+    TEST_CHECK(arm_tb.pc == 0x1000);
+    TEST_CHECK(arm_tb.icount == 2);
+    TEST_CHECK(arm_tb.size == sizeof(arm_store));
     {
         uint64_t patch_address = 0x1000;
         uint64_t replacement_instruction = 0xb9000002;

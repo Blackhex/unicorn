@@ -22,12 +22,6 @@ ucsubclass = 0
 if not hasattr(sys.modules[__name__], "__file__"):
     __file__ = inspect.getfile(inspect.currentframe())
 
-_lib = {'darwin': 'libunicorn.2.dylib',
-        'win32': 'unicorn.dll',
-        'cygwin': 'cygunicorn.dll',
-        'linux': 'libunicorn.so.2',
-        'linux2': 'libunicorn.so.2'}
-
 # Windows DLL in dependency order
 _all_windows_dlls = (
     "libwinpthread-1.dll",
@@ -56,16 +50,14 @@ def _load_win_support(path):
 
 
 # Initial attempt: load all dlls globally
-if sys.platform in ('win32', 'cygwin'):
-    _load_win_support('')
+_load_win_support('')
 
 
 def _load_lib(path):
     try:
-        if sys.platform in ('win32', 'cygwin'):
-            _load_win_support(path)
+        _load_win_support(path)
 
-        lib_file = os.path.join(path, _lib.get(sys.platform, 'libunicorn.so.2'))
+        lib_file = os.path.join(path, 'unicorn.dll')
         dll = ctypes.cdll.LoadLibrary(lib_file)
         # print('SUCCESS')
         return dll
@@ -82,14 +74,12 @@ _uc = None
 # - we can get the path to the local libraries by parsing our filename
 # - global load
 # - python's lib directory
-# - last-gasp attempt at some hardcoded paths on darwin and linux
 
 _path_list = [os.getenv('LIBUNICORN_PATH', None),
               pkg_resources.resource_filename(__name__, 'lib'),
               os.path.join(os.path.split(__file__)[0], 'lib'),
               '',
               distutils.sysconfig.get_python_lib(),
-              "/usr/local/lib/" if sys.platform == 'darwin' else '/usr/lib64',
               os.getenv('PATH', '')]
 
 # print(_path_list)

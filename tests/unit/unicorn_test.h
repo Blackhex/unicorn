@@ -4,8 +4,44 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <unicorn/unicorn.h>
+
+#if defined(_WIN32)
+static void unicorn_test_initialize_working_set(void);
+#define TEST_INIT unicorn_test_initialize_working_set()
+#endif
+
 #include "acutest.h"
 #include "config-host.h"
+
+#if defined(_WIN32)
+static void unicorn_test_initialize_working_set(void)
+{
+    const char *request = getenv("ARM64EMU_CTEST_HARD_WORKING_SET");
+    SIZE_T minimum, maximum;
+    DWORD flags;
+    const SIZE_T cap = (SIZE_T)3 * 1024 * 1024 * 1024;
+
+    if (request == NULL) {
+        return;
+    }
+    if (strcmp(request, "1") != 0) {
+        fprintf(stderr, "Invalid ARM64EMU_CTEST_HARD_WORKING_SET value.\n");
+        exit(1);
+    }
+    if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), 1024 * 1024, cap,
+                                    QUOTA_LIMITS_HARDWS_MAX_ENABLE) ||
+        !GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum,
+                                    &flags)) {
+        fprintf(stderr, "Unable to apply native test working-set cap: %lu.\n",
+                (unsigned long)GetLastError());
+        exit(1);
+    }
+    if (maximum != cap || !(flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE)) {
+        fprintf(stderr, "Native test working-set cap readback mismatch.\n");
+        exit(1);
+    }
+}
+#endif
 
 // Copied from glibc-2.29
 

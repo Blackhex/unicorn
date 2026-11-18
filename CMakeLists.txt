@@ -3,6 +3,8 @@
 
 cmake_minimum_required(VERSION 3.5...3.20)
 
+include(cmake/windows-host.cmake)
+
 # Only required for MSVC, but we can't know the compiler at this point because we haven't
 # called enable_language() or project(), and if we did that it would lock in the old
 # policy. Setting these policies is harmless for non-MSVC though, so just enable them
@@ -57,7 +59,9 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 endif()
 
-project(unicorn C)
+project(unicorn NONE)
+include(cmake/windows-host.cmake)
+enable_language(C)
 
 # We depend on the availability of the CMAKE_MSVC_RUNTIME_LIBRARY, which is only
 # available in CMake 3.15 and above (see also the comments above in regards to policy

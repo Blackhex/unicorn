@@ -38,6 +38,28 @@ jobs:
           branch: master
           path: artifact
 
+      - name: Keep only required Windows build artifacts
+        shell: python
+        run: |
+          from pathlib import Path
+          import shutil
+          root = Path("artifact")
+          expected = {
+              f"windows-{toolchain}{bits}-{linkage}.7z"
+              for toolchain, bits in (("msvc", "64"), ("msvc", "32"),
+                                      ("mingw", "64"), ("mingw", "32"))
+              for linkage in ("shared", "static")
+          }
+          for name in expected:
+              if not (root / name / name).is_file():
+                  raise FileNotFoundError(f"Missing Windows artifact: {name}")
+          for item in root.iterdir():
+              if item.name not in expected:
+                  if item.is_dir():
+                      shutil.rmtree(item)
+                  else:
+                      item.unlink()
+
       - name: Display structure of downloaded files
         run: ls -R
         working-directory: artifact

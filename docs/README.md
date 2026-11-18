@@ -1,8 +1,9 @@
-Documention of Unicorn engine.
+Documentation of Unicorn engine.
 
-* How to compile & install Unicorn.
+* [How to compile and install Unicorn on Windows](COMPILE.md).
 
-	http://unicorn-engine.org/docs/
+The external upstream documentation below may describe platforms outside this
+workspace's Windows-only support.
 
 * Tutorial on programming with C & Python languages.
 

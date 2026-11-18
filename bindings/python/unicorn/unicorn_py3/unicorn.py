@@ -90,15 +90,11 @@ def __load_uc_lib() -> ctypes.CDLL:
                     else:
                         loaded_dlls.add(dllname)
 
-    platform = sys.platform
-
     # Initial attempt: load all dlls globally
-    if platform in ('win32', 'cygwin'):
-        __load_win_support(Path())
+    __load_win_support(Path())
 
     def _load_lib(path: Path, lib_name: str):
-        if platform in ('win32', 'cygwin'):
-            __load_win_support(path)
+        __load_win_support(path)
 
         lib_file = path / lib_name
 
@@ -126,19 +122,10 @@ def __load_uc_lib() -> ctypes.CDLL:
         canonicals,
         PurePath(inspect.getfile(__load_uc_lib)).parent / 'lib',
         '',
-        r'/usr/local/lib' if sys.platform == 'darwin' else r'/usr/lib64',
     ] + [PurePath(p) / 'unicorn' / 'lib' for p in sys.path]
 
     # filter out None elements
     lib_locations = tuple(Path(loc) for loc in lib_locations if loc is not None)
-
-    lib_name = {
-        'cygwin': 'cygunicorn.dll',
-        'darwin': 'libunicorn.2.dylib',
-        'linux':  'libunicorn.so.2',
-        'linux2': 'libunicorn.so.2',
-        'win32':  'unicorn.dll'
-    }.get(platform, "libunicorn.so")
 
     def __attempt_load(libname: str):
         T = TypeVar('T')
@@ -151,7 +138,7 @@ def __load_uc_lib() -> ctypes.CDLL:
 
         return __pick_first_valid(_load_lib(loc, libname) for loc in lib_locations)
 
-    lib = __attempt_load(lib_name) or __attempt_load('libunicorn.so')
+    lib = __attempt_load('unicorn.dll')
 
     if lib is None:
         raise ImportError('Failed to load the Unicorn dynamic library')

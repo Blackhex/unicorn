@@ -1,14 +1,14 @@
 # Unicorn
 
-Unicorn is a lightweight, multi-platform, multi-architecture CPU emulator framework
-based on [QEMU](http://qemu.org).
+Unicorn is a lightweight, multi-architecture CPU emulator framework
+based on [QEMU](http://qemu.org). This workspace supports Windows hosts.
 
 Unicorn offers some unparalleled features:
 
 - Multi-architecture: ARM, ARM64 (ARMv8), M68K, MIPS, PowerPC, RISCV, SPARC, S390X, TriCore and X86 (16, 32, 64-bit)
 - Clean/simple/lightweight/intuitive architecture-neutral API
 - Implemented in pure C language, with bindings for Crystal, Clojure, Visual Basic, Perl, Rust, Ruby, Python, Java, .NET, Go, Delphi/Free Pascal, Haskell, Pharo, and Lua.
-- Native support for Windows & *nix (with Mac OSX, Linux, *BSD & Solaris confirmed)
+- Windows-host builds and distribution; the CPU engines are OS-neutral
 - High performance via Just-In-Time compilation
 - Support for fine-grained instrumentation at various levels
 - Thread-safety by design
@@ -22,34 +22,43 @@ Originally written by Nguyen Anh Quynh, polished and redesigned by elicn, mainta
 
 ## Install
 
-Install a prebuilt wheel from PyPI:
+On Windows, install a compatible prebuilt wheel from PyPI:
 
-```bash
-python3 -m pip install unicorn
+```powershell
+python -m pip install unicorn
 ```
+
+This installs the published package, not the checked-out workspace sources.
 
 In case you would like to develop the bindings:
 
-```bash
-DEBUG=1 THREADS=4 python3 -m pip install --user -e .
+```powershell
+$env:DEBUG = "1"
+$env:THREADS = "4"
+python -m pip install --user -e .
 # Workaround for Pylance
-DEBUG=1 THREADS=4 python3 -m pip install --user -e . --config-settings editable_mode=strict
+python -m pip install --user -e . --config-settings editable_mode=strict
 ```
 
 or install it by building it by yourself:
 
-```bash
-THREADS=4 python3 -m pip install --user .
+```powershell
+$env:THREADS = "4"
+python -m pip install --user .
 ```
 
 Explanations for arguments:
 
 - `THREADS=4` will use 4 threads for building.
 - `DEBUG=1` will build debug version of unicorn.
-- `--user` will install the bindings to your user directory instead of requiring root permission.
+- `--user` installs the bindings to your user directory.
 - `-e` infers the editable mode, which gives your instant feedback instead of re-compiling every time.
 
-Note that you should setup a valid building environment according to docs/COMPILE.md but not necessarily build it because `setup.py` will do this for you. 
+Set up the Windows build environment described in [COMPILE.md](../../docs/COMPILE.md).
+The CI wheel jobs produce Windows x86 and x64 wheels; native Windows ARM64
+wheel publication is not currently configured. `LIBUNICORN_PATH` can select
+an existing compatible Windows backend instead of building one. Source imports
+and Python distribution builds require a Windows host.
 
 ## Python2 compatibility
 

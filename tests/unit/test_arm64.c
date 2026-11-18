@@ -1,4 +1,3 @@
-#include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
 #include <stdbool.h>

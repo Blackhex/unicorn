@@ -1,6 +1,12 @@
 This documentation explains how to install the Java binding for Unicorn
 from source.
 
+This workspace supports Windows hosts and Windows guests only. The upstream
+Makefile instructions and Linux shellcode example below are historical; they
+are not a supported Windows workspace build or guest route. The core engine
+has [Windows compilation instructions](../../docs/COMPILE.md); these workflows
+do not validate a Windows Java binding build.
+
 0. Follow `docs/COMPILE.md` in the root directory to compile the core to the `build` directory.
 
    Note: by default, the Java binding native library will be built by statically linking to

@@ -357,6 +357,13 @@ fn generate_bindings() {
 }
 
 fn main() {
+    let host = env::var("HOST").expect("Cargo did not provide HOST");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo did not provide target OS");
+    assert!(
+        cfg!(windows) && host.split('-').any(|part| part == "windows") && target_os == "windows",
+        "Unicorn requires a Windows host and target"
+    );
+
     watch_source_files();
 
     generate_bindings();

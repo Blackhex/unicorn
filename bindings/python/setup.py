@@ -21,15 +21,13 @@ SRC_DIR = os.path.join(ROOT_DIR, 'src')
 UC_DIR = SRC_DIR if os.path.exists(SRC_DIR) else os.path.join(ROOT_DIR, '../..')
 BUILD_DIR = os.path.join(UC_DIR, 'build_python')
 
-if sys.platform == 'darwin':
-    LIBRARY_FILE = "libunicorn.2.dylib"
-    STATIC_LIBRARY_FILE = "libunicorn.a"
-elif sys.platform in ('win32', 'cygwin'):
-    LIBRARY_FILE = "unicorn.dll"
-    STATIC_LIBRARY_FILE = "unicorn.lib"
-else:
-    LIBRARY_FILE = "libunicorn.so.2"
-    STATIC_LIBRARY_FILE = "libunicorn.a"
+LIBRARY_FILE = "unicorn.dll"
+STATIC_LIBRARY_FILE = "unicorn.lib"
+
+
+def require_windows():
+    if sys.platform != 'win32':
+        raise RuntimeError("Unicorn Python distributions require a Windows host")
 
 
 def clean_bins():
@@ -131,6 +129,7 @@ def build_libraries():
 
 class CustomSDist(sdist):
     def run(self):
+        require_windows()
         clean_bins()
         copy_sources()
         return super().run()
@@ -138,6 +137,7 @@ class CustomSDist(sdist):
 
 class CustomBuild(build_py):
     def run(self):
+        require_windows()
         if 'LIBUNICORN_PATH' in os.environ:
             log.info("Skipping building C extensions since LIBUNICORN_PATH is set")
         else:

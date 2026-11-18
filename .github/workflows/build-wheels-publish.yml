@@ -41,21 +41,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # NOTE: Doing this to parallelize and speed up workflow
-          # i686 - manylinux
-          - { os: ubuntu-latest, arch: i686, cibw_build: 'cp*-manylinux*', cibw_skip: 'cp36*' }
-          # i686 - musllinux
-          - { os: ubuntu-latest, arch: i686, cibw_build: 'cp*-musllinux*', cibw_skip: 'cp36*' }
-          # x86_64 - manylinux
-          - { os: ubuntu-latest, arch: x86_64, cibw_build: 'cp*-manylinux*', cibw_skip: 'cp36*' }
-          # x86_64 - musllinux
-          - { os: ubuntu-latest, arch: x86_64, cibw_build: 'cp*-musllinux*', cibw_skip: 'cp36*' }
-          # aarch64 - manylinux
-          - { os: ubuntu-24.04-arm, arch: aarch64, cibw_build: 'cp*-manylinux*', cibw_skip: 'cp36*' }
-          # aarch64 - musllinux
-          - { os: ubuntu-24.04-arm, arch: aarch64, cibw_build: 'cp*-musllinux*', cibw_skip: 'cp36*' }
-          - { os: macos-13, arch: x86_64, cibw_build: 'cp*', cibw_skip: 'cp36*' }
-          - { os: macos-14, arch: arm64, cibw_build: 'cp*', cibw_skip: 'cp36* cp37*' }
           - { os: windows-2022, arch: AMD64, cibw_build: 'cp*', cibw_skip: 'cp36*' }
           - { os: windows-2022, arch: x86, cibw_build: 'cp*', cibw_skip: 'cp36*' }
 
@@ -86,12 +71,6 @@ jobs:
         with:
           vs-version: '17'
 
-      # https://cibuildwheel.pypa.io/en/stable/faq/#macos-building-cpython-38-wheels-on-arm64
-      - uses: actions/setup-python@v5
-        if: runner.os == 'macOS' && runner.arch == 'ARM64'
-        with:
-          python-version: 3.8
-
       - name: '🛠️ Win MSVC 32 dev cmd setup'
         if: runner.os == 'Windows' && matrix.arch == 'x86'
         uses: ilammy/msvc-dev-cmd@v1
@@ -104,10 +83,6 @@ jobs:
         with:
           arch: x64
 
-      - name: '🛠️ Set up QEMU'
-        if: runner.os == 'Linux' && matrix.arch == 'i686'
-        uses: docker/setup-qemu-action@v3
-
       - name: '🚧 cibuildwheel run'
         uses: pypa/cibuildwheel@v2.23.3
         env:
@@ -116,11 +91,8 @@ jobs:
           CIBW_SKIP: ${{ matrix.cibw_skip }}
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_ENVIRONMENT: DEBUG=${{ env.UNICORN_DEBUG }} GENERATORS='Visual Studio 17 2022'
-          CIBW_ENVIRONMENT_PASS_LINUX: DEBUG
           CIBW_TEST_EXTRAS: test
           CIBW_TEST_COMMAND: 'python -m unittest discover -v {project}/tests/regress "*.py"'
-          # https://github.com/pypa/cibuildwheel/pull/1169
-          CIBW_TEST_SKIP: "cp38-macosx_*:arm64"
         with:
           package-dir: bindings/python
           output-dir: wheelhouse
@@ -135,7 +107,7 @@ jobs:
           python3 -m wheel tags --python-tag='py2' --abi-tag=none wheelhouse/*cp37*.whl
 
       - uses: LizardByte/actions/actions/setup_python@v2025.715.25226
-        if: (runner.os == 'Linux' && (matrix.arch == 'x86_64' || matrix.arch == 'aarch64') && matrix.cibw_build == 'cp*-manylinux*') || (runner.os == 'macOS' && matrix.arch == 'arm64') || (runner.os == 'Windows' && matrix.arch == 'AMD64')
+        if: matrix.arch == 'AMD64'
         with:
           python-version: 2.7
 
@@ -147,13 +119,6 @@ jobs:
           C:/Python27/python.exe -m pip install capstone==4.0.2 wheelhouse/*py2*.whl
           C:/Python27/python.exe -m unittest discover tests/regress "*.py"
 
-      # NOTE: no python2.7 support for macos-13: https://github.com/LizardByte/setup-python-action/issues/2
-      - name: 'Python 2.7 tests - Non-Windows'
-        if: (runner.os == 'Linux' && (matrix.arch == 'x86_64' || matrix.arch == 'aarch64') && matrix.cibw_build == 'cp*-manylinux*') || (runner.os == 'macOS' && matrix.arch == 'arm64')
-        run: |
-          python2 -m pip install capstone==4.0.2 wheelhouse/*py2*.whl
-          python2 -m unittest discover tests/regress "*.py"
-
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
@@ -161,18 +126,39 @@ jobs:
 
   make_sdist:
     name: Make SDist
-    runs-on: ubuntu-latest
+    runs-on: windows-2022
+    env:
+      GENERATORS: 'Visual Studio 17 2022'
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Python build prerequisites
+        run: python -m pip install -U pip build "setuptools>=64"
+
+      - name: Test Windows Python admission
+        run: python -m unittest discover -s bindings/python/tests -p "test_windows_*.py" -v
+
       - name: Build SDist
         run: |
-          python3 -m pip install -U pip build
-          python3 -m build --sdist bindings/python
-          python3 -m pip install bindings/python/dist/*.tar.gz
-          python3 -c 'import unicorn; print(f"Unicorn version installed from sdist: {unicorn.__version__}")'
+          python -m build --sdist bindings/python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Get-ChildItem bindings/python/dist/*.tar.gz | Select-Object -First 1
+          if (-not $archive) { throw "Missing source distribution" }
+          python -m pip install $archive.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import unicorn; print(unicorn.__version__)"
 
       - uses: actions/upload-artifact@v4
         with:

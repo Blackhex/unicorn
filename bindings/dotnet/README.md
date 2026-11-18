@@ -1,6 +1,10 @@
 This documentation explains how to use the .NET binding for Unicorn
 from source. 
 
+This workspace supports Windows hosts and Windows guests only. The Linux
+instructions below are retained as historical upstream text, not a supported
+build route. See [Windows compilation](../../docs/COMPILE.md).
+
 0. Install the core engine as a dependency
 
    Follow README in the root directory to compile & install the core.

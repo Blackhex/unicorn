@@ -6,6 +6,10 @@ Pascal/Delphi language binding for the [Unicorn emulator](http://www.unicorn-eng
 *Unicorn* is a lightweight multi-platform, multi-architecture CPU emulator framework
 based on [QEMU](http://www.qemu.org/).
 
+This workspace supports Windows hosts and Windows guests only. Mentions of
+Mac OS and Linux below are historical upstream text, not supported platforms
+in this workspace. See [Windows compilation](../../docs/COMPILE.md).
+
 ## License
 
 `GPLv2`

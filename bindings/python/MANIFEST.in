@@ -1,9 +1,6 @@
 recursive-include src *
-recursive-include prebuilt *
-graft unicorn/lib
+recursive-include prebuilt *.dll *.lib
+recursive-include unicorn/lib *.dll *.lib
 graft unicorn/include
-global-include *.a
-global-include *.so.2
-global-include *.*lib
-global-include *.dll
 global-include *.h
+global-exclude *.so *.so.* *.dylib

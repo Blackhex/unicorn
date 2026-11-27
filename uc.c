@@ -29,6 +29,7 @@
 
 #include "qemu/include/tcg/tcg-apple-jit.h"
 #include "qemu/include/qemu/queue.h"
+#include "qemu/include/exec/tb-cflags.h"
 #include "qemu-common.h"
 
 static void clear_deleted_hooks(uc_engine *uc);
@@ -1509,6 +1510,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     uc->stop_request = false;
 
     uc->emu_count = count;
+    if (count > 0) {
+        uint32_t count_cflags = (uint32_t)MIN(count, CF_COUNT_MASK);
+        uc->cpu->cflags_next_tb = count_cflags;
+    }
     // remove count hook if counting isn't necessary
     if (count <= 0 && uc->count_hook != 0) {
         uc_hook_del(uc, uc->count_hook);

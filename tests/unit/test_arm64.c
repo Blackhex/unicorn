@@ -664,6 +664,40 @@ static void test_arm64_pc_guarantee(void)
     OK(uc_close(uc));
 }
 
+static void test_arm64_suspended_code_hook_cb(uc_engine *uc, uint64_t address,
+                                               uint32_t size, void *user_data)
+{
+    size_t *count = user_data;
+    (*count)++;
+}
+
+static void test_arm64_suspended_code_hook_across_tb(void)
+{
+    uc_engine *uc;
+    const char code[] =
+        "\x1f\x20\x03\xd5" // nop
+        "\x02\x00\x00\x14" // b #8
+        "\x1f\x20\x03\xd5" // skipped nop
+        "\x1f\x20\x03\xd5"; // nop in the second translation block
+    uc_hook hook;
+    size_t count = 0;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE,
+                   test_arm64_suspended_code_hook_cb, &count, 1, 0));
+
+    OK(uc_hook_suspend(uc, hook));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    TEST_CHECK_(count == 0, "suspended hook count was %zu", count);
+
+    OK(uc_hook_resume(uc, hook));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    TEST_CHECK_(count == 3, "resumed hook count was %zu", count);
+
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm64_until", test_arm64_until},
              {"test_arm64_code_patching", test_arm64_code_patching},
              {"test_arm64_code_patching_count", test_arm64_code_patching_count},
@@ -682,4 +716,6 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
              {"test_arm64_mem_prot_regress", test_arm64_mem_prot_regress},
              {"test_arm64_mem_hook_read_write", test_arm64_mem_hook_read_write},
              {"test_arm64_pc_guarantee", test_arm64_pc_guarantee},
+             {"test_arm64_suspended_code_hook_across_tb",
+              test_arm64_suspended_code_hook_across_tb},
              {NULL, NULL}};

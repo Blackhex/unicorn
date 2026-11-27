@@ -679,7 +679,7 @@ void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void** args, int args_le
     TCGContext *tcg_ctx = uc->tcg_ctx;
     GHashTable *helper_table = uc->tcg_ctx->helper_table;
 
-    info->func = hk->callback;
+    info->func = helper_uc_tracecode_inline;
     info->name = name;
     info->flags = 0; // From helper-head.h
 
@@ -689,7 +689,7 @@ void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void** args, int args_le
     case UC_HOOK_CODE:
         // (*uc_cb_hookcode_t)(uc_engine *uc, uint64_t address, uint32_t size, void *user_data);
         sizemask = dh_sizemask(void, 0) | dh_sizemask(ptr, 1) | dh_sizemask(i64, 2) | dh_sizemask(i32, 3) | dh_sizemask(ptr, 4);
-        snprintf(name, 63, "hookcode_%d_%" PRIxPTR , hk->type, (uintptr_t)hk->callback);
+        snprintf(name, 63, "hookcode_%d", hk->type);
         break;
 
     default:
@@ -716,7 +716,8 @@ static void uc_free_inline_hook_info(void *p)
 
 void uc_del_inline_hook(uc_engine *uc, struct hook *hk)
 {
-    g_hash_table_remove(uc->tcg_ctx->custom_helper_infos, hk->callback);
+    (void)uc;
+    (void)hk;
 }
 
 void tcg_context_init(TCGContext *s)

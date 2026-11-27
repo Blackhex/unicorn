@@ -1104,6 +1104,43 @@ UNICORN_EXPORT
 uc_err uc_hook_del(uc_engine *uc, uc_hook hh);
 
 /*
+ Suspend a hook callback without removing it from its hook list.
+ This call returns only after callbacks already using the hook have completed.
+
+ @uc: handle returned by uc_open()
+ @hh: handle returned by uc_hook_add()
+
+ @return UC_ERR_OK on success, UC_ERR_HOOK for an invalid hook handle, or
+   UC_ERR_RESOURCE when called by the hook's own callback.
+*/
+UNICORN_EXPORT
+uc_err uc_hook_suspend(uc_engine *uc, uc_hook hh);
+
+/*
+ Resume a suspended hook callback in its original hook-list position.
+
+ @uc: handle returned by uc_open()
+ @hh: handle returned by uc_hook_add()
+
+ @return UC_ERR_OK on success, or UC_ERR_HOOK for an invalid hook handle.
+*/
+UNICORN_EXPORT
+uc_err uc_hook_resume(uc_engine *uc, uc_hook hh);
+
+/*
+ Query whether a hook callback is suspended.
+
+ @uc: handle returned by uc_open()
+ @hh: handle returned by uc_hook_add()
+ @suspended: receives the current suspension state
+
+ @return UC_ERR_OK on success, UC_ERR_HOOK for an invalid hook handle, or
+   UC_ERR_ARG when @suspended is NULL.
+*/
+UNICORN_EXPORT
+uc_err uc_hook_is_suspended(uc_engine *uc, uc_hook hh, bool *suspended);
+
+/*
  Variables to control which state should be stored in the context.
  Defaults to UC_CTL_CONTEXT_CPU. The options are used in a bitfield
  so to enable more then one content the binary or of the required

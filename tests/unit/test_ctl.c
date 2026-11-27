@@ -300,6 +300,168 @@ static void test_uc_hook_cached_uaf(void)
     OK(uc_close(uc));
 }
 
+static void test_uc_hook_count_cb(uc_engine *uc, uint64_t address,
+                                  uint32_t size, void *user_data)
+{
+    size_t *count = user_data;
+    (*count)++;
+}
+
+struct hook_self_suspend_state {
+    uc_hook hook;
+    uc_err result;
+};
+
+static void test_uc_hook_self_suspend_cb(uc_engine *uc, uint64_t address,
+                                         uint32_t size, void *user_data)
+{
+    struct hook_self_suspend_state *state = user_data;
+    state->result = uc_hook_suspend(uc, state->hook);
+}
+
+static void test_uc_hook_suspend_lifecycle(void)
+{
+    uc_engine *uc;
+    char code[] = "\x90";
+    uc_hook suspended_hook, neighbor_hook;
+    size_t suspended_count = 0;
+    size_t neighbor_count = 0;
+    bool suspended = false;
+    struct hook_self_suspend_state self_suspend = {0, UC_ERR_OK};
+    uc_hook self_suspend_hook;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_hook_add(uc, &suspended_hook, UC_HOOK_CODE,
+                   test_uc_hook_count_cb, &suspended_count, 1, 0));
+    OK(uc_hook_add(uc, &neighbor_hook, UC_HOOK_CODE, test_uc_hook_count_cb,
+                   &neighbor_count, 1, 0));
+
+    OK(uc_hook_suspend(uc, suspended_hook));
+    OK(uc_hook_suspend(uc, suspended_hook));
+    OK(uc_hook_is_suspended(uc, suspended_hook, &suspended));
+    TEST_CHECK(suspended);
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(suspended_count == 0);
+    TEST_CHECK(neighbor_count == 1);
+
+    OK(uc_hook_resume(uc, suspended_hook));
+    OK(uc_hook_resume(uc, suspended_hook));
+    OK(uc_hook_is_suspended(uc, suspended_hook, &suspended));
+    TEST_CHECK(!suspended);
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(suspended_count == 1);
+    TEST_CHECK(neighbor_count == 2);
+
+    OK(uc_hook_add(uc, &self_suspend_hook, UC_HOOK_CODE,
+                   test_uc_hook_self_suspend_cb, &self_suspend, 1, 0));
+    self_suspend.hook = self_suspend_hook;
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(self_suspend.result == UC_ERR_RESOURCE);
+    OK(uc_hook_is_suspended(uc, self_suspend_hook, &suspended));
+    TEST_CHECK(!suspended);
+
+    OK(uc_hook_suspend(uc, suspended_hook));
+    OK(uc_hook_del(uc, suspended_hook));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_resume(uc, suspended_hook));
+    uc_assert_err(UC_ERR_HOOK,
+                  uc_hook_is_suspended(uc, suspended_hook, &suspended));
+
+    OK(uc_close(uc));
+}
+
+struct hook_order_recorder {
+    int events[8];
+    size_t count;
+};
+
+struct hook_order_state {
+    struct hook_order_recorder *recorder;
+    int marker;
+};
+
+static void test_uc_hook_order_cb(uc_engine *uc, uint64_t address,
+                                  uint32_t size, void *user_data)
+{
+    struct hook_order_state *state = user_data;
+    state->recorder->events[state->recorder->count++] = state->marker;
+}
+
+static void test_uc_hook_suspend_preserves_order(void)
+{
+    uc_engine *uc;
+    char code[] = "\x90";
+    uc_hook first, middle, last;
+    struct hook_order_recorder recorder = {{0}, 0};
+    struct hook_order_state states[] = {
+        {&recorder, 1},
+        {&recorder, 2},
+        {&recorder, 3},
+    };
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_hook_add(uc, &first, UC_HOOK_CODE, test_uc_hook_order_cb, &states[0],
+                   1, 0));
+    OK(uc_hook_add(uc, &middle, UC_HOOK_CODE, test_uc_hook_order_cb, &states[1],
+                   1, 0));
+    OK(uc_hook_add(uc, &last, UC_HOOK_CODE, test_uc_hook_order_cb, &states[2],
+                   1, 0));
+
+    OK(uc_hook_suspend(uc, middle));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(recorder.count == 2);
+    TEST_CHECK(recorder.events[0] == 1);
+    TEST_CHECK(recorder.events[1] == 3);
+
+    recorder.count = 0;
+    OK(uc_hook_resume(uc, middle));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(recorder.count == 3);
+    TEST_CHECK(recorder.events[0] == 1);
+    TEST_CHECK(recorder.events[1] == 2);
+    TEST_CHECK(recorder.events[2] == 3);
+
+    OK(uc_close(uc));
+}
+
+static void test_uc_hook_suspend_invalid_handle(void)
+{
+    uc_engine *uc, *foreign_uc, *closed_uc;
+    char code[] = "\x90";
+    uc_hook local_hook, foreign_hook, closed_hook;
+    size_t count = 0;
+    bool suspended = false;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    uc_common_setup(&foreign_uc, UC_ARCH_X86, UC_MODE_32, code,
+                    sizeof(code) - 1);
+    uc_common_setup(&closed_uc, UC_ARCH_X86, UC_MODE_32, code,
+                    sizeof(code) - 1);
+    OK(uc_hook_add(uc, &local_hook, UC_HOOK_CODE, test_uc_hook_count_cb,
+                   &count, 1, 0));
+    OK(uc_hook_add(foreign_uc, &foreign_hook, UC_HOOK_CODE,
+                   test_uc_hook_count_cb, &count, 1, 0));
+    OK(uc_hook_add(closed_uc, &closed_hook, UC_HOOK_CODE,
+                   test_uc_hook_count_cb, &count, 1, 0));
+    OK(uc_close(closed_uc));
+
+    uc_assert_err(UC_ERR_HOOK, uc_hook_suspend(uc, 0));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_resume(uc, 0));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_is_suspended(uc, 0, &suspended));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_suspend(uc, foreign_hook));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_resume(uc, foreign_hook));
+    uc_assert_err(UC_ERR_HOOK,
+                  uc_hook_is_suspended(uc, foreign_hook, &suspended));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_suspend(uc, closed_hook));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_resume(uc, closed_hook));
+    uc_assert_err(UC_ERR_HOOK,
+                  uc_hook_is_suspended(uc, closed_hook, &suspended));
+
+    OK(uc_hook_suspend(uc, local_hook));
+    OK(uc_hook_resume(uc, local_hook));
+    OK(uc_close(foreign_uc));
+    OK(uc_close(uc));
+}
+
 static void test_uc_emu_stop_set_ip_callback(uc_engine *uc, uint64_t address,
                                              uint32_t size, void *userdata)
 {
@@ -413,6 +575,11 @@ TEST_LIST = {
     {"test_uc_ctl_change_page_size_arm64", test_uc_ctl_change_page_size_arm64},
 #endif
     {"test_uc_hook_cached_uaf", test_uc_hook_cached_uaf},
+    {"test_uc_hook_suspend_lifecycle", test_uc_hook_suspend_lifecycle},
+    {"test_uc_hook_suspend_preserves_order",
+     test_uc_hook_suspend_preserves_order},
+    {"test_uc_hook_suspend_invalid_handle",
+     test_uc_hook_suspend_invalid_handle},
     {"test_uc_emu_stop_set_ip", test_uc_emu_stop_set_ip},
     {"test_tlb_clear", test_tlb_clear},
     {"test_noexec", test_noexec},

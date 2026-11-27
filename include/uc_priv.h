@@ -9,7 +9,9 @@
 #include <stdio.h>
 
 #include "qemu.h"
+#include "qemu/atomic.h"
 #include "qemu/xxhash.h"
+#include "tcg/tcg-apple-jit.h"
 #include "unicorn/unicorn.h"
 #include "list.h"
 
@@ -158,11 +160,15 @@ typedef uc_tcg_flush_tlb uc_tb_flush_t;
 typedef uc_err (*uc_set_tlb_t)(struct uc_struct *uc, int mode);
 
 struct hook {
+    uc_hook handle;
+    struct uc_struct *owner;
     int type;       // UC_HOOK_*
     int insn;       // instruction for HOOK_INSN
     int refs;       // reference count to free hook stored in multiple lists
+    unsigned int inflight;
     int op;         // opcode for HOOK_TCG_OPCODE
     int op_flags;   // opcode flags for HOOK_TCG_OPCODE
+    bool suspended;
     bool to_delete; // set to true when the hook is deleted by the user. The
                     // destruction of the hook is delayed.
     uint64_t begin, end; // only trigger if PC or memory access is in this
@@ -171,6 +177,19 @@ struct hook {
     void *user_data;
     GHashTable *hooked_regions; // The regions this hook instrumented on
 };
+
+struct uc_hook_claim_frame {
+    struct hook *hook;
+    struct uc_hook_claim_frame *previous;
+};
+
+bool uc_hook_dispatch_claim(struct uc_struct *uc, struct hook *hook);
+void uc_hook_dispatch_enter(struct uc_hook_claim_frame *frame,
+                            struct hook *hook);
+void uc_hook_dispatch_leave(struct uc_hook_claim_frame *frame);
+void uc_hook_dispatch_release(struct uc_struct *uc, struct hook *hook);
+void helper_uc_tracecode_inline(void *handle, uint64_t address, uint32_t size,
+                                void *hook_data);
 
 // Add an inline hook to helper_table
 typedef void (*uc_add_inline_hook_t)(struct uc_struct *uc, struct hook *hk,
@@ -361,7 +380,11 @@ struct uc_struct {
     // linked lists containing hooks per type
     struct list hook[UC_HOOK_MAX];
     struct list hooks_to_del;
+    struct list retired_hooks;
     int hooks_count[UC_HOOK_MAX];
+    volatile long hook_lock;
+    unsigned int hook_api_users;
+    bool hook_closing;
 
     // hook to count number of instructions for uc_emu_start()
     uc_hook count_hook;
@@ -433,6 +456,46 @@ struct uc_struct {
     bool current_executable;
     bool skip_sync_pc_on_exit;
 };
+
+#undef JIT_CALLBACK_GUARD
+#undef JIT_CALLBACK_GUARD_VAR
+
+#if defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) &&                 \
+    (defined(__arm__) || defined(__aarch64__))
+#define UC_HOOK_JIT_BEFORE()                                                  \
+    bool executable = uc->current_executable;                                 \
+    assert_executable(executable)
+#define UC_HOOK_JIT_AFTER() jit_write_protect(executable)
+#else
+#define UC_HOOK_JIT_BEFORE() (void)uc
+#define UC_HOOK_JIT_AFTER() ((void)0)
+#endif
+
+#define JIT_CALLBACK_GUARD(x)                                                 \
+    do {                                                                       \
+        if (uc_hook_dispatch_claim(uc, hook)) {                                \
+            struct uc_hook_claim_frame hook_claim_frame;                       \
+            uc_hook_dispatch_enter(&hook_claim_frame, hook);                   \
+            UC_HOOK_JIT_BEFORE();                                              \
+            x;                                                                 \
+            UC_HOOK_JIT_AFTER();                                               \
+            uc_hook_dispatch_leave(&hook_claim_frame);                         \
+            uc_hook_dispatch_release(uc, hook);                                \
+        }                                                                      \
+    } while (0)
+
+#define JIT_CALLBACK_GUARD_VAR(var, x)                                        \
+    do {                                                                       \
+        if (uc_hook_dispatch_claim(uc, hook)) {                                \
+            struct uc_hook_claim_frame hook_claim_frame;                       \
+            uc_hook_dispatch_enter(&hook_claim_frame, hook);                   \
+            UC_HOOK_JIT_BEFORE();                                              \
+            var = x;                                                           \
+            UC_HOOK_JIT_AFTER();                                               \
+            uc_hook_dispatch_leave(&hook_claim_frame);                         \
+            uc_hook_dispatch_release(uc, hook);                                \
+        }                                                                      \
+    } while (0)
 
 // Metadata stub for the variable-size cpu context used with uc_context_*()
 struct uc_context {

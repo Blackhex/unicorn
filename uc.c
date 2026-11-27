@@ -35,6 +35,126 @@ static void clear_deleted_hooks(uc_engine *uc);
 static uc_err uc_snapshot(uc_engine *uc);
 static uc_err uc_restore_latest_snapshot(uc_engine *uc);
 
+static volatile long next_hook_handle;
+
+#if defined(_MSC_VER)
+#define UC_THREAD_LOCAL __declspec(thread)
+#else
+#define UC_THREAD_LOCAL _Thread_local
+#endif
+
+static UC_THREAD_LOCAL struct uc_hook_claim_frame *current_hook_claim;
+
+static void hook_state_lock(uc_engine *uc)
+{
+#if defined(_MSC_VER)
+    while (InterlockedCompareExchange(&uc->hook_lock, 1, 0) != 0) {
+#else
+    while (atomic_cmpxchg(&uc->hook_lock, 0, 1) != 0) {
+#endif
+        usleep(50);
+    }
+}
+
+static void hook_state_unlock(uc_engine *uc)
+{
+#if defined(_MSC_VER)
+    InterlockedExchange(&uc->hook_lock, 0);
+#else
+    __sync_lock_release(&uc->hook_lock);
+#endif
+}
+
+static uc_hook allocate_hook_handle(void)
+{
+    return (uc_hook)(unsigned long)atomic_inc_fetch(&next_hook_handle);
+}
+
+static struct hook *hook_find_locked(uc_engine *uc, uc_hook handle)
+{
+    struct list_item *cur;
+    struct hook *hook;
+    int i;
+
+    if (handle == 0 || uc->hook_closing) {
+        return NULL;
+    }
+
+    for (i = 0; i < UC_HOOK_MAX; i++) {
+        for (cur = uc->hook[i].head; cur != NULL; cur = cur->next) {
+            hook = (struct hook *)cur->data;
+            if (hook->handle == handle && !hook->to_delete) {
+                return hook;
+            }
+        }
+    }
+
+    return NULL;
+}
+
+static bool hook_claimed_by_current_thread(struct hook *hook)
+{
+    struct uc_hook_claim_frame *frame;
+
+    for (frame = current_hook_claim; frame != NULL; frame = frame->previous) {
+        if (frame->hook == hook) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool engine_claimed_by_current_thread(uc_engine *uc)
+{
+    struct uc_hook_claim_frame *frame;
+
+    for (frame = current_hook_claim; frame != NULL; frame = frame->previous) {
+        if (frame->hook->owner == uc) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool uc_hook_dispatch_claim(uc_engine *uc, struct hook *hook)
+{
+    bool claimed = false;
+
+    hook_state_lock(uc);
+    if (!uc->hook_closing && hook->owner == uc && !hook->to_delete &&
+        !hook->suspended) {
+        hook->inflight++;
+        claimed = true;
+    }
+    hook_state_unlock(uc);
+
+    return claimed;
+}
+
+void uc_hook_dispatch_enter(struct uc_hook_claim_frame *frame,
+                            struct hook *hook)
+{
+    frame->hook = hook;
+    frame->previous = current_hook_claim;
+    current_hook_claim = frame;
+}
+
+void uc_hook_dispatch_leave(struct uc_hook_claim_frame *frame)
+{
+    assert(current_hook_claim == frame);
+    current_hook_claim = frame->previous;
+}
+
+void uc_hook_dispatch_release(uc_engine *uc, struct hook *hook)
+{
+    hook_state_lock(uc);
+    assert(hook->inflight > 0);
+    hook->inflight--;
+    hook_state_unlock(uc);
+}
+
 #if defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) &&                 \
     (defined(__arm__) || defined(__aarch64__))
 static void save_jit_state(uc_engine *uc)
@@ -274,6 +394,7 @@ static uc_err uc_init_engine(uc_engine *uc)
     }
 
     uc->hooks_to_del.delete_fn = hook_delete;
+    uc->retired_hooks.delete_fn = hook_delete;
 
     for (int i = 0; i < UC_HOOK_MAX; i++) {
         uc->hook[i].delete_fn = hook_delete;
@@ -504,6 +625,36 @@ uc_err uc_close(uc_engine *uc)
         return UC_ERR_OK;
     }
 
+    hook_state_lock(uc);
+    if (engine_claimed_by_current_thread(uc)) {
+        hook_state_unlock(uc);
+        return UC_ERR_RESOURCE;
+    }
+    uc->hook_closing = true;
+    for (;;) {
+        bool busy = uc->hook_api_users != 0;
+
+        for (i = 0; !busy && i < UC_HOOK_MAX; i++) {
+            struct list_item *cur;
+
+            for (cur = uc->hook[i].head; cur != NULL; cur = cur->next) {
+                if (((struct hook *)cur->data)->inflight != 0) {
+                    busy = true;
+                    break;
+                }
+            }
+        }
+
+        if (!busy) {
+            break;
+        }
+
+        hook_state_unlock(uc);
+        usleep(50);
+        hook_state_lock(uc);
+    }
+    hook_state_unlock(uc);
+
     // Flush all translation buffers or we leak memory allocated by MMU
     uc->tb_flush(uc);
 
@@ -558,10 +709,12 @@ uc_err uc_close(uc_engine *uc)
 
     // free hooks and hook lists
     clear_deleted_hooks(uc);
-
+    hook_state_lock(uc);
     for (i = 0; i < UC_HOOK_MAX; i++) {
         list_clear(&uc->hook[i]);
     }
+    list_clear(&uc->retired_hooks);
+    hook_state_unlock(uc);
 
     free(uc->mapped_blocks);
 
@@ -1059,6 +1212,7 @@ static void clear_deleted_hooks(uc_engine *uc)
     struct hook *hook;
     int i;
 
+    hook_state_lock(uc);
     for (cur = uc->hooks_to_del.head;
          cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
         assert(hook->to_delete);
@@ -1067,9 +1221,13 @@ static void clear_deleted_hooks(uc_engine *uc)
                 break;
             }
         }
+        if (!list_exists(&uc->retired_hooks, hook)) {
+            hook_append(&uc->retired_hooks, hook);
+        }
     }
 
     list_clear(&uc->hooks_to_del);
+    hook_state_unlock(uc);
 }
 
 UNICORN_EXPORT
@@ -1921,14 +2079,18 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
 
     hook->begin = begin;
     hook->end = end;
+    hook->handle = allocate_hook_handle();
+    hook->owner = uc;
     hook->type = type;
     hook->callback = callback;
     hook->user_data = user_data;
     hook->refs = 0;
+    hook->inflight = 0;
+    hook->suspended = false;
     hook->to_delete = false;
     hook->hooked_regions = g_hash_table_new_full(
         hooked_regions_hash, hooked_regions_equal, g_free, NULL);
-    *hh = (uc_hook)hook;
+    *hh = hook->handle;
 
     // UC_HOOK_INSN has an extra argument for instruction ID
     if (type & UC_HOOK_INSN) {
@@ -1946,14 +2108,17 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
             }
         }
 
+        hook_state_lock(uc);
         if (uc->hook_insert) {
             if (hook_insert(&uc->hook[UC_HOOK_INSN_IDX], hook) == NULL) {
+                hook_state_unlock(uc);
                 free(hook);
                 restore_jit_state(uc);
                 return UC_ERR_NOMEM;
             }
         } else {
             if (hook_append(&uc->hook[UC_HOOK_INSN_IDX], hook) == NULL) {
+                hook_state_unlock(uc);
                 free(hook);
                 restore_jit_state(uc);
                 return UC_ERR_NOMEM;
@@ -1961,6 +2126,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         }
 
         uc->hooks_count[UC_HOOK_INSN_IDX]++;
+        hook_state_unlock(uc);
         restore_jit_state(uc);
         return UC_ERR_OK;
     }
@@ -1981,14 +2147,17 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
             }
         }
 
+        hook_state_lock(uc);
         if (uc->hook_insert) {
             if (hook_insert(&uc->hook[UC_HOOK_TCG_OPCODE_IDX], hook) == NULL) {
+                hook_state_unlock(uc);
                 free(hook);
                 restore_jit_state(uc);
                 return UC_ERR_NOMEM;
             }
         } else {
             if (hook_append(&uc->hook[UC_HOOK_TCG_OPCODE_IDX], hook) == NULL) {
+                hook_state_unlock(uc);
                 free(hook);
                 restore_jit_state(uc);
                 return UC_ERR_NOMEM;
@@ -1996,21 +2165,26 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         }
 
         uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX]++;
+        hook_state_unlock(uc);
+        restore_jit_state(uc);
         return UC_ERR_OK;
     }
 
+    hook_state_lock(uc);
     while ((type >> i) > 0) {
         if ((type >> i) & 1) {
             // TODO: invalid hook error?
             if (i < UC_HOOK_MAX) {
                 if (uc->hook_insert) {
                     if (hook_insert(&uc->hook[i], hook) == NULL) {
+                        hook_state_unlock(uc);
                         free(hook);
                         restore_jit_state(uc);
                         return UC_ERR_NOMEM;
                     }
                 } else {
                     if (hook_append(&uc->hook[i], hook) == NULL) {
+                        hook_state_unlock(uc);
                         free(hook);
                         restore_jit_state(uc);
                         return UC_ERR_NOMEM;
@@ -2027,6 +2201,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     if (hook->refs == 0) {
         free(hook);
     }
+    hook_state_unlock(uc);
 
     restore_jit_state(uc);
     return ret;
@@ -2036,15 +2211,18 @@ UNICORN_EXPORT
 uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
 {
     int i;
-    struct hook *hook = (struct hook *)hh;
+    struct hook *hook;
 
     UC_INIT(uc);
 
-    // we can't dereference hook->type if hook is invalid
-    // so for now we need to iterate over all possible types to remove the hook
-    // which is less efficient
-    // an optimization would be to align the hook pointer
-    // and store the type mask in the hook pointer.
+    hook_state_lock(uc);
+    hook = hook_find_locked(uc, hh);
+    if (hook == NULL) {
+        hook_state_unlock(uc);
+        restore_jit_state(uc);
+        return UC_ERR_OK;
+    }
+
     for (i = 0; i < UC_HOOK_MAX; i++) {
         if (list_exists(&uc->hook[i], (void *)hook)) {
             g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region,
@@ -2055,9 +2233,108 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
             hook_append(&uc->hooks_to_del, hook);
         }
     }
+    hook_state_unlock(uc);
 
     restore_jit_state(uc);
     return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err uc_hook_suspend(uc_engine *uc, uc_hook hh)
+{
+    struct hook *hook;
+    uc_err err = UC_ERR_OK;
+
+    UC_INIT(uc);
+
+    hook_state_lock(uc);
+    hook = hook_find_locked(uc, hh);
+    if (hook == NULL) {
+        hook_state_unlock(uc);
+        restore_jit_state(uc);
+        return UC_ERR_HOOK;
+    }
+
+    uc->hook_api_users++;
+    if (hook_claimed_by_current_thread(hook)) {
+        err = UC_ERR_RESOURCE;
+    } else {
+        hook->suspended = true;
+        while (hook->inflight != 0 && !hook->to_delete &&
+               !uc->hook_closing) {
+            hook_state_unlock(uc);
+            usleep(50);
+            hook_state_lock(uc);
+        }
+        if (hook->to_delete || uc->hook_closing) {
+            err = UC_ERR_HOOK;
+        }
+    }
+    uc->hook_api_users--;
+    hook_state_unlock(uc);
+
+    restore_jit_state(uc);
+    return err;
+}
+
+UNICORN_EXPORT
+uc_err uc_hook_resume(uc_engine *uc, uc_hook hh)
+{
+    struct hook *hook;
+
+    UC_INIT(uc);
+
+    hook_state_lock(uc);
+    hook = hook_find_locked(uc, hh);
+    if (hook == NULL) {
+        hook_state_unlock(uc);
+        restore_jit_state(uc);
+        return UC_ERR_HOOK;
+    }
+    hook->suspended = false;
+    hook_state_unlock(uc);
+
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err uc_hook_is_suspended(uc_engine *uc, uc_hook hh, bool *suspended)
+{
+    struct hook *hook;
+
+    if (suspended == NULL) {
+        return UC_ERR_ARG;
+    }
+
+    UC_INIT(uc);
+
+    hook_state_lock(uc);
+    hook = hook_find_locked(uc, hh);
+    if (hook == NULL) {
+        hook_state_unlock(uc);
+        restore_jit_state(uc);
+        return UC_ERR_HOOK;
+    }
+    *suspended = hook->suspended;
+    hook_state_unlock(uc);
+
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
+void helper_uc_tracecode_inline(void *handle, uint64_t address, uint32_t size,
+                                void *hook_data)
+{
+    struct uc_struct *uc = handle;
+    struct hook *hook = hook_data;
+
+    if (unlikely(uc->stop_request)) {
+        return;
+    }
+
+    JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
+        uc, address, size, hook->user_data));
 }
 
 // TCG helper

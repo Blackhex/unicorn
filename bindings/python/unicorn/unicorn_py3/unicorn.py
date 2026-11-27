@@ -189,6 +189,9 @@ def __set_lib_prototypes(lib: ctypes.CDLL) -> None:
     __set_prototype('uc_free', uc_err, void_p)
     __set_prototype('uc_hook_add', uc_err, uc_engine, PTR(uc_hook_h), s32, void_p, void_p, u64, u64)
     __set_prototype('uc_hook_del', uc_err, uc_engine, uc_hook_h)
+    __set_prototype('uc_hook_suspend', uc_err, uc_engine, uc_hook_h)
+    __set_prototype('uc_hook_resume', uc_err, uc_engine, uc_hook_h)
+    __set_prototype('uc_hook_is_suspended', uc_err, uc_engine, uc_hook_h, PTR(ctypes.c_bool))
     __set_prototype('uc_mem_map', uc_err, uc_engine, u64, u64, u32)
     __set_prototype('uc_mem_map_ptr', uc_err, uc_engine, u64, u64, u32, void_p)
     __set_prototype('uc_mem_protect', uc_err, uc_engine, u64, u64, u32)
@@ -1154,6 +1157,51 @@ class Uc(RegStateManager):
             raise UcError(status)
 
         del self._callbacks[handle]
+
+    def hook_suspend(self, handle: int) -> None:
+        """Suspend an existing hook.
+
+        Args:
+            handle: hook handle
+        """
+
+        status = uclib.uc_hook_suspend(self._uch, uc_hook_h(handle))
+
+        if status != uc.UC_ERR_OK:
+            raise UcError(status)
+
+    def hook_resume(self, handle: int) -> None:
+        """Resume an existing hook.
+
+        Args:
+            handle: hook handle
+        """
+
+        status = uclib.uc_hook_resume(self._uch, uc_hook_h(handle))
+
+        if status != uc.UC_ERR_OK:
+            raise UcError(status)
+
+    def hook_is_suspended(self, handle: int) -> bool:
+        """Check whether an existing hook is suspended.
+
+        Args:
+            handle: hook handle
+
+        Returns: whether the hook is suspended
+        """
+
+        suspended = ctypes.c_bool()
+        status = uclib.uc_hook_is_suspended(
+            self._uch,
+            uc_hook_h(handle),
+            ctypes.byref(suspended),
+        )
+
+        if status != uc.UC_ERR_OK:
+            raise UcError(status)
+
+        return suspended.value
 
     def query(self, prop: int) -> int:
         """Query an internal Unicorn property.

@@ -484,14 +484,16 @@ struct uc_struct {
         }                                                                      \
     } while (0)
 
-#define JIT_CALLBACK_GUARD_VAR(var, x)                                        \
+#define JIT_CALLBACK_GUARD_VAR(ran, var, x)                                   \
     do {                                                                       \
+        (ran) = false;                                                         \
         if (uc_hook_dispatch_claim(uc, hook)) {                                \
             struct uc_hook_claim_frame hook_claim_frame;                       \
             uc_hook_dispatch_enter(&hook_claim_frame, hook);                   \
             UC_HOOK_JIT_BEFORE();                                              \
             var = x;                                                           \
             UC_HOOK_JIT_AFTER();                                               \
+            (ran) = true;                                                      \
             uc_hook_dispatch_leave(&hook_claim_frame);                         \
             uc_hook_dispatch_release(uc, hook);                                \
         }                                                                      \

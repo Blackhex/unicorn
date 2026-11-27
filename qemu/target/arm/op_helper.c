@@ -966,7 +966,8 @@ uint32_t HELPER(uc_hooksys64)(CPUARMState *env, uint32_t insn, void *hk)
         cp_reg.val = 0;
     }
 
-    uint32_t ret;
-    JIT_CALLBACK_GUARD_VAR(ret, ((uc_cb_insn_sys_t)(hook->callback))(uc, uc_rt, &cp_reg, hook->user_data));
-    return ret;
+    uint32_t ret = 0;
+    bool callback_ran;
+    JIT_CALLBACK_GUARD_VAR(callback_ran, ret, ((uc_cb_insn_sys_t)(hook->callback))(uc, uc_rt, &cp_reg, hook->user_data));
+    return callback_ran ? ret : 0;
 }

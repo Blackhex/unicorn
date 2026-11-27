@@ -199,6 +199,45 @@ static void test_arm64_mrs_hook(void)
     OK(uc_close(uc));
 }
 
+struct test_arm64_mrs_suspend_state {
+    size_t calls;
+};
+
+static uint32_t test_arm64_mrs_suspend_cb(uc_engine *uc, uc_arm64_reg reg,
+                                          const uc_arm64_cp_reg *cp_reg,
+                                          void *user_data)
+{
+    struct test_arm64_mrs_suspend_state *state = user_data;
+    state->calls++;
+    return 1;
+}
+
+static void test_arm64_suspended_mrs_executes_instruction(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    struct test_arm64_mrs_suspend_state state = {0};
+    uint64_t r_x2 = UINT64_MAX;
+    // mrs x2, tpidrro_el0
+    char code[] = "\x62\xd0\x3b\xd5";
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_LITTLE_ENDIAN | UC_MODE_ARM,
+                    code, sizeof(code) - 1, UC_CPU_ARM64_A72);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INSN,
+                   (void *)test_arm64_mrs_suspend_cb, &state, 1, 0,
+                   UC_ARM64_INS_MRS));
+    OK(uc_hook_suspend(uc, hook));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X2, &r_x2));
+
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X2, &r_x2));
+
+    TEST_CHECK(state.calls == 0);
+    TEST_CHECK(r_x2 == 0);
+
+    OK(uc_close(uc));
+}
+
 static bool test_arm64_correct_address_in_small_jump_hook_callback(
     uc_engine *uc, int type, uint64_t address, int size, int64_t value,
     void *user_data)
@@ -704,6 +743,8 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
              {"test_arm64_v8_pac", test_arm64_v8_pac},
              {"test_arm64_read_sctlr", test_arm64_read_sctlr},
              {"test_arm64_mrs_hook", test_arm64_mrs_hook},
+             {"test_arm64_suspended_mrs_executes_instruction",
+              test_arm64_suspended_mrs_executes_instruction},
              {"test_arm64_correct_address_in_small_jump_hook",
               test_arm64_correct_address_in_small_jump_hook},
              {"test_arm64_correct_address_in_long_jump_hook",

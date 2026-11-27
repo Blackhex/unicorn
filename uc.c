@@ -34,8 +34,19 @@
 static void clear_deleted_hooks(uc_engine *uc);
 static uc_err uc_snapshot(uc_engine *uc);
 static uc_err uc_restore_latest_snapshot(uc_engine *uc);
+static uc_err uc_init_engine(struct uc_struct *uc);
 
 static volatile long next_hook_handle;
+static volatile long engine_lifetime_lock;
+
+struct engine_lifetime {
+    uc_engine *uc;
+    unsigned int users;
+    bool closing;
+    struct engine_lifetime *next;
+};
+
+static struct engine_lifetime *engine_lifetimes;
 
 #if defined(_MSC_VER)
 #define UC_THREAD_LOCAL __declspec(thread)
@@ -44,6 +55,110 @@ static volatile long next_hook_handle;
 #endif
 
 static UC_THREAD_LOCAL struct uc_hook_claim_frame *current_hook_claim;
+
+static void engine_lifetime_state_lock(void)
+{
+#if defined(_MSC_VER)
+    while (InterlockedCompareExchange(&engine_lifetime_lock, 1, 0) != 0) {
+#else
+    while (atomic_cmpxchg(&engine_lifetime_lock, 0, 1) != 0) {
+#endif
+        usleep(50);
+    }
+}
+
+static void engine_lifetime_state_unlock(void)
+{
+#if defined(_MSC_VER)
+    InterlockedExchange(&engine_lifetime_lock, 0);
+#else
+    __sync_lock_release(&engine_lifetime_lock);
+#endif
+}
+
+static bool engine_lifetime_register(uc_engine *uc)
+{
+    struct engine_lifetime *lifetime = calloc(1, sizeof(*lifetime));
+
+    if (lifetime == NULL) {
+        return false;
+    }
+
+    lifetime->uc = uc;
+    engine_lifetime_state_lock();
+    lifetime->next = engine_lifetimes;
+    engine_lifetimes = lifetime;
+    engine_lifetime_state_unlock();
+    return true;
+}
+
+static bool engine_lifetime_acquire(uc_engine *uc)
+{
+    struct engine_lifetime *lifetime;
+    bool acquired = false;
+
+    engine_lifetime_state_lock();
+    for (lifetime = engine_lifetimes; lifetime != NULL;
+         lifetime = lifetime->next) {
+        if (lifetime->uc == uc) {
+            if (!lifetime->closing) {
+                lifetime->users++;
+                acquired = true;
+            }
+            break;
+        }
+    }
+    engine_lifetime_state_unlock();
+    return acquired;
+}
+
+static void engine_lifetime_release(uc_engine *uc)
+{
+    struct engine_lifetime *lifetime;
+
+    engine_lifetime_state_lock();
+    for (lifetime = engine_lifetimes; lifetime != NULL;
+         lifetime = lifetime->next) {
+        if (lifetime->uc == uc) {
+            assert(lifetime->users > 0);
+            lifetime->users--;
+            break;
+        }
+    }
+    engine_lifetime_state_unlock();
+}
+
+static bool engine_lifetime_close(uc_engine *uc)
+{
+    struct engine_lifetime **link;
+    struct engine_lifetime *lifetime;
+
+    engine_lifetime_state_lock();
+    for (link = &engine_lifetimes; *link != NULL; link = &(*link)->next) {
+        if ((*link)->uc == uc) {
+            break;
+        }
+    }
+    if (*link == NULL || (*link)->closing) {
+        engine_lifetime_state_unlock();
+        return false;
+    }
+
+    lifetime = *link;
+    lifetime->closing = true;
+    while (lifetime->users != 0) {
+        engine_lifetime_state_unlock();
+        usleep(50);
+        engine_lifetime_state_lock();
+    }
+    for (link = &engine_lifetimes; *link != lifetime; link = &(*link)->next) {
+        assert(*link != NULL);
+    }
+    *link = lifetime->next;
+    engine_lifetime_state_unlock();
+    free(lifetime);
+    return true;
+}
 
 static void hook_state_lock(uc_engine *uc)
 {
@@ -116,6 +231,32 @@ static bool engine_claimed_by_current_thread(uc_engine *uc)
     }
 
     return false;
+}
+
+static bool hook_api_begin(uc_engine *uc)
+{
+    if (!engine_lifetime_acquire(uc)) {
+        return false;
+    }
+
+    hook_state_lock(uc);
+    if (uc->hook_closing) {
+        hook_state_unlock(uc);
+        engine_lifetime_release(uc);
+        return false;
+    }
+    uc->hook_api_users++;
+    hook_state_unlock(uc);
+    return true;
+}
+
+static void hook_api_end(uc_engine *uc)
+{
+    hook_state_lock(uc);
+    assert(uc->hook_api_users > 0);
+    uc->hook_api_users--;
+    hook_state_unlock(uc);
+    engine_lifetime_release(uc);
 }
 
 bool uc_hook_dispatch_claim(uc_engine *uc, struct hook *hook)
@@ -606,6 +747,10 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
         uc->init_done = false;
         uc->cpu_model = INT_MAX; // INT_MAX means the default cpu model.
 
+        if (!engine_lifetime_register(uc)) {
+            free(uc);
+            return UC_ERR_NOMEM;
+        }
         *result = uc;
 
         return UC_ERR_OK;
@@ -620,16 +765,19 @@ uc_err uc_close(uc_engine *uc)
     int i;
     MemoryRegion *mr;
 
+    if (engine_claimed_by_current_thread(uc)) {
+        return UC_ERR_RESOURCE;
+    }
+    if (!engine_lifetime_close(uc)) {
+        return UC_ERR_HANDLE;
+    }
+
     if (!uc->init_done) {
         free(uc);
         return UC_ERR_OK;
     }
 
     hook_state_lock(uc);
-    if (engine_claimed_by_current_thread(uc)) {
-        hook_state_unlock(uc);
-        return UC_ERR_RESOURCE;
-    }
     uc->hook_closing = true;
     for (;;) {
         bool busy = uc->hook_api_users != 0;
@@ -1236,6 +1384,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 {
     uc_err err;
 
+    if (!engine_lifetime_acquire(uc)) {
+        return UC_ERR_HANDLE;
+    }
+
     // reset the counter
     uc->emu_counter = 0;
     uc->invalid_error = UC_ERR_OK;
@@ -1246,13 +1398,22 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 
     // Avoid nested uc_emu_start saves wrong jit states.
     if (uc->nested_level == 0) {
-        UC_INIT(uc);
+        save_jit_state(uc);
+        if (unlikely(!uc->init_done)) {
+            err = uc_init_engine(uc);
+            if (unlikely(err != UC_ERR_OK)) {
+                restore_jit_state(uc);
+                engine_lifetime_release(uc);
+                return err;
+            }
+        }
     }
 
     // Advance the nested levels. We must decrease the level count by one when
     // we return from uc_emu_start.
     if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
         // We can't support so many nested levels.
+        engine_lifetime_release(uc);
         return UC_ERR_RESOURCE;
     }
     uc->nested_level++;
@@ -1369,6 +1530,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         uc->hook_insert = 0;
         if (err != UC_ERR_OK) {
             uc->nested_level--;
+            if (uc->nested_level == 0) {
+                restore_jit_state(uc);
+            }
+            engine_lifetime_release(uc);
             return err;
         }
     }
@@ -1408,6 +1573,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     // once we are done.
     err = uc->invalid_error;
     uc->invalid_error = 0;
+    engine_lifetime_release(uc);
     return err;
 }
 
@@ -2212,14 +2378,27 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
 {
     int i;
     struct hook *hook;
+    uc_err err;
 
-    UC_INIT(uc);
+    if (!hook_api_begin(uc)) {
+        return UC_ERR_OK;
+    }
+    save_jit_state(uc);
+    if (unlikely(!uc->init_done)) {
+        err = uc_init_engine(uc);
+        if (unlikely(err != UC_ERR_OK)) {
+            restore_jit_state(uc);
+            hook_api_end(uc);
+            return err;
+        }
+    }
 
     hook_state_lock(uc);
     hook = hook_find_locked(uc, hh);
     if (hook == NULL) {
         hook_state_unlock(uc);
         restore_jit_state(uc);
+        hook_api_end(uc);
         return UC_ERR_OK;
     }
 
@@ -2236,6 +2415,7 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
     hook_state_unlock(uc);
 
     restore_jit_state(uc);
+    hook_api_end(uc);
     return UC_ERR_OK;
 }
 
@@ -2245,17 +2425,28 @@ uc_err uc_hook_suspend(uc_engine *uc, uc_hook hh)
     struct hook *hook;
     uc_err err = UC_ERR_OK;
 
-    UC_INIT(uc);
+    if (!hook_api_begin(uc)) {
+        return UC_ERR_HOOK;
+    }
+    save_jit_state(uc);
+    if (unlikely(!uc->init_done)) {
+        err = uc_init_engine(uc);
+        if (unlikely(err != UC_ERR_OK)) {
+            restore_jit_state(uc);
+            hook_api_end(uc);
+            return err;
+        }
+    }
 
     hook_state_lock(uc);
     hook = hook_find_locked(uc, hh);
     if (hook == NULL) {
         hook_state_unlock(uc);
         restore_jit_state(uc);
+        hook_api_end(uc);
         return UC_ERR_HOOK;
     }
 
-    uc->hook_api_users++;
     if (hook_claimed_by_current_thread(hook)) {
         err = UC_ERR_RESOURCE;
     } else {
@@ -2270,10 +2461,10 @@ uc_err uc_hook_suspend(uc_engine *uc, uc_hook hh)
             err = UC_ERR_HOOK;
         }
     }
-    uc->hook_api_users--;
     hook_state_unlock(uc);
 
     restore_jit_state(uc);
+    hook_api_end(uc);
     return err;
 }
 
@@ -2281,20 +2472,34 @@ UNICORN_EXPORT
 uc_err uc_hook_resume(uc_engine *uc, uc_hook hh)
 {
     struct hook *hook;
+    uc_err err;
 
-    UC_INIT(uc);
+    if (!hook_api_begin(uc)) {
+        return UC_ERR_HOOK;
+    }
+    save_jit_state(uc);
+    if (unlikely(!uc->init_done)) {
+        err = uc_init_engine(uc);
+        if (unlikely(err != UC_ERR_OK)) {
+            restore_jit_state(uc);
+            hook_api_end(uc);
+            return err;
+        }
+    }
 
     hook_state_lock(uc);
     hook = hook_find_locked(uc, hh);
     if (hook == NULL) {
         hook_state_unlock(uc);
         restore_jit_state(uc);
+        hook_api_end(uc);
         return UC_ERR_HOOK;
     }
     hook->suspended = false;
     hook_state_unlock(uc);
 
     restore_jit_state(uc);
+    hook_api_end(uc);
     return UC_ERR_OK;
 }
 
@@ -2302,24 +2507,38 @@ UNICORN_EXPORT
 uc_err uc_hook_is_suspended(uc_engine *uc, uc_hook hh, bool *suspended)
 {
     struct hook *hook;
+    uc_err err;
 
     if (suspended == NULL) {
         return UC_ERR_ARG;
     }
 
-    UC_INIT(uc);
+    if (!hook_api_begin(uc)) {
+        return UC_ERR_HOOK;
+    }
+    save_jit_state(uc);
+    if (unlikely(!uc->init_done)) {
+        err = uc_init_engine(uc);
+        if (unlikely(err != UC_ERR_OK)) {
+            restore_jit_state(uc);
+            hook_api_end(uc);
+            return err;
+        }
+    }
 
     hook_state_lock(uc);
     hook = hook_find_locked(uc, hh);
     if (hook == NULL) {
         hook_state_unlock(uc);
         restore_jit_state(uc);
+        hook_api_end(uc);
         return UC_ERR_HOOK;
     }
     *suspended = hook->suspended;
     hook_state_unlock(uc);
 
     restore_jit_state(uc);
+    hook_api_end(uc);
     return UC_ERR_OK;
 }
 

@@ -1528,6 +1528,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     int error_code;
     struct hook *hook;
     bool handled;
+    bool callback_ran;
     HOOK_FOREACH_VAR_DECLARE;
     struct uc_struct *uc = env->uc;
     MemoryRegion *mr;
@@ -1572,9 +1573,9 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                         cpu_restore_state(uc->cpu, retaddr, false);
                         synced = true;
                     }
-                    JIT_CALLBACK_GUARD_VAR(handled,
+                    JIT_CALLBACK_GUARD_VAR(callback_ran, handled,
                                            ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_FETCH_UNMAPPED, paddr, size, 0, hook->user_data));
-                    if (handled)
+                    if (callback_ran && handled)
                         break;
 
                     // the last callback may already asked to stop emulation
@@ -1593,9 +1594,9 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                         cpu_restore_state(uc->cpu, retaddr, false);
                         synced = true;
                     }
-                    JIT_CALLBACK_GUARD_VAR(handled, 
+                    JIT_CALLBACK_GUARD_VAR(callback_ran, handled,
                                            ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_READ_UNMAPPED, paddr, size, 0, hook->user_data));
-                    if (handled)
+                    if (callback_ran && handled)
                         break;
 
                     // the last callback may already asked to stop emulation
@@ -1693,9 +1694,11 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                     cpu_restore_state(uc->cpu, retaddr, false);
                     synced = true;
                 }
-                JIT_CALLBACK_GUARD_VAR(handled, 
-                                       ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_READ_PROT, paddr, size, 0, hook->user_data));
-                if (handled)
+                JIT_CALLBACK_GUARD_VAR(
+                    callback_ran, handled,
+                    ((uc_cb_eventmem_t)hook->callback)(
+                        uc, UC_MEM_READ_PROT, paddr, size, 0, hook->user_data));
+                if (callback_ran && handled)
                     break;
 
                 // the last callback may already asked to stop emulation
@@ -1743,9 +1746,9 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                     cpu_restore_state(uc->cpu, retaddr, false);
                     synced = true;
                 }
-                JIT_CALLBACK_GUARD_VAR(handled,
+                JIT_CALLBACK_GUARD_VAR(callback_ran, handled,
                                        ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_FETCH_PROT, paddr, size, 0, hook->user_data));
-                if (handled)
+                if (callback_ran && handled)
                     break;
 
                 // the last callback may already asked to stop emulation
@@ -2169,6 +2172,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
     size_t size = memop_size(op);
     struct hook *hook;
     bool handled;
+    bool callback_ran;
     MemoryRegion *mr;
     bool synced = false;
 
@@ -2224,9 +2228,9 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                 cpu_restore_state(uc->cpu, retaddr, false);
                 synced = true;
             }
-            JIT_CALLBACK_GUARD_VAR(handled,
+            JIT_CALLBACK_GUARD_VAR(callback_ran, handled,
                                    ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_WRITE_UNMAPPED, paddr, size, val, hook->user_data));
-            if (handled)
+            if (callback_ran && handled)
                 break;
 
             // the last callback may already asked to stop emulation
@@ -2277,9 +2281,9 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                 cpu_restore_state(uc->cpu, retaddr, false);
                 synced = true;
             }
-            JIT_CALLBACK_GUARD_VAR(handled,
+            JIT_CALLBACK_GUARD_VAR(callback_ran, handled,
                                    ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_WRITE_PROT, paddr, size, val, hook->user_data));
-            if (handled)
+            if (callback_ran && handled)
                 break;
 
             // the last callback may already asked to stop emulation

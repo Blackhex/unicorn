@@ -336,6 +336,7 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
 static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
 {
     bool catched = false;
+    bool callback_ran;
     struct uc_struct *uc = cpu->uc;
     struct hook *hook;
 
@@ -349,8 +350,8 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
             if (hook->to_delete) {
                 continue;
             }
-            JIT_CALLBACK_GUARD_VAR(catched, ((uc_cb_hookinsn_invalid_t)hook->callback)(uc, hook->user_data));
-            if (catched) {
+            JIT_CALLBACK_GUARD_VAR(callback_ran, catched, ((uc_cb_hookinsn_invalid_t)hook->callback)(uc, hook->user_data));
+            if (callback_ran && catched) {
                 break;
             }
         }

@@ -109,6 +109,7 @@ void helper_cpuid(CPUX86State *env)
     uc_engine *uc = env->uc;
     struct hook *hook;
     int skip_cpuid = 0;
+    bool callback_ran;
     bool synced = false;
     cpu_svm_check_intercept_param(env, SVM_EXIT_CPUID, 0, GETPC());
 
@@ -128,7 +129,10 @@ void helper_cpuid(CPUX86State *env)
                 cpu_restore_state(uc->cpu, pc, false);
                 synced = true;
             }
-            JIT_CALLBACK_GUARD_VAR(skip_cpuid, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
+            JIT_CALLBACK_GUARD_VAR(callback_ran, skip_cpuid, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
+            if (!callback_ran) {
+                continue;
+            }
         }
 
         // the last callback may already asked to stop emulation
@@ -217,6 +221,7 @@ void helper_rdtsc(CPUX86State *env)
     uc_engine *uc = env->uc;
     struct hook *hook;
     int skip_rdtsc = 0;
+    bool callback_ran;
     bool synced = false;
 
     if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -240,7 +245,10 @@ void helper_rdtsc(CPUX86State *env)
                 cpu_restore_state(uc->cpu, pc, false);
                 synced = true;
             }
-            JIT_CALLBACK_GUARD_VAR(skip_rdtsc, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
+            JIT_CALLBACK_GUARD_VAR(callback_ran, skip_rdtsc, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
+            if (!callback_ran) {
+                continue;
+            }
         }
 
         // the last callback may already asked to stop emulation
@@ -261,6 +269,7 @@ void helper_rdtscp(CPUX86State *env)
     uc_engine *uc = env->uc;
     struct hook *hook;
     int skip_rdtscp = 0;
+    bool callback_ran;
     bool synced = false;
 
     if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -284,7 +293,10 @@ void helper_rdtscp(CPUX86State *env)
                 cpu_restore_state(uc->cpu, pc, false);
                 synced = true;
             }
-            JIT_CALLBACK_GUARD_VAR(skip_rdtscp, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
+            JIT_CALLBACK_GUARD_VAR(callback_ran, skip_rdtscp, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
+            if (!callback_ran) {
+                continue;
+            }
         }
 
         // the last callback may already asked to stop emulation

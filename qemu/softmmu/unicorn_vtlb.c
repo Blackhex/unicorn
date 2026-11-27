@@ -50,6 +50,7 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
 {
     bool handled = false;
     bool ret = false;
+    bool callback_ran;
     struct uc_struct *uc = cs->uc;
     uc_tlb_entry e;
     struct hook *hook;
@@ -64,8 +65,11 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
         if (!HOOK_BOUND_CHECK(hook, address)) {
             continue;
         }
+        JIT_CALLBACK_GUARD_VAR(callback_ran, ret, ((uc_cb_tlbevent_t)hook->callback)(uc, address & TARGET_PAGE_MASK, rw_to_mem_type(rw), &e, hook->user_data));
+        if (!callback_ran) {
+            continue;
+        }
         handled = true;
-        JIT_CALLBACK_GUARD_VAR(ret, ((uc_cb_tlbevent_t)hook->callback)(uc, address & TARGET_PAGE_MASK, rw_to_mem_type(rw), &e, hook->user_data));
         if (ret) {
             break;
         }

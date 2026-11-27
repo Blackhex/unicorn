@@ -118,6 +118,7 @@ uint8_t cpu_inb(struct uc_struct *uc, uint32_t addr, uintptr_t retaddr)
     // Unicorn: call registered IN callbacks
     struct hook *hook;
     bool synced = false;
+    bool callback_ran;
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(uc, hook, UC_HOOK_INSN) {
         if (hook->to_delete)
@@ -128,8 +129,10 @@ uint8_t cpu_inb(struct uc_struct *uc, uint32_t addr, uintptr_t retaddr)
                 synced = true;
             }
             uint8_t ret;
-            JIT_CALLBACK_GUARD_VAR(ret, ((uc_cb_insn_in_t)hook->callback)(uc, addr, 1, hook->user_data));
-            return ret;
+            JIT_CALLBACK_GUARD_VAR(callback_ran, ret, ((uc_cb_insn_in_t)hook->callback)(uc, addr, 1, hook->user_data));
+            if (callback_ran) {
+                return ret;
+            }
         }
     }
 
@@ -148,6 +151,7 @@ uint16_t cpu_inw(struct uc_struct *uc, uint32_t addr, uintptr_t retaddr)
     // Unicorn: call registered IN callbacks
     struct hook *hook;
     bool synced = false;
+    bool callback_ran;
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(uc, hook, UC_HOOK_INSN) {
         if (hook->to_delete)
@@ -158,8 +162,10 @@ uint16_t cpu_inw(struct uc_struct *uc, uint32_t addr, uintptr_t retaddr)
                 synced = true;
             }
             uint16_t ret;
-            JIT_CALLBACK_GUARD_VAR(ret, ((uc_cb_insn_in_t)hook->callback)(uc, addr, 2, hook->user_data));
-            return ret;
+            JIT_CALLBACK_GUARD_VAR(callback_ran, ret, ((uc_cb_insn_in_t)hook->callback)(uc, addr, 2, hook->user_data));
+            if (callback_ran) {
+                return ret;
+            }
         }
     }
 
@@ -180,6 +186,7 @@ uint32_t cpu_inl(struct uc_struct *uc, uint32_t addr, uintptr_t retaddr)
     // Unicorn: call registered IN callbacks
     struct hook *hook;
     bool synced = false;
+    bool callback_ran;
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(uc, hook, UC_HOOK_INSN) {
         if (hook->to_delete)
@@ -190,8 +197,10 @@ uint32_t cpu_inl(struct uc_struct *uc, uint32_t addr, uintptr_t retaddr)
                 synced = true;
             }
             uint32_t ret;
-            JIT_CALLBACK_GUARD_VAR(ret, ((uc_cb_insn_in_t)hook->callback)(uc, addr, 4, hook->user_data));
-            return ret;
+            JIT_CALLBACK_GUARD_VAR(callback_ran, ret, ((uc_cb_insn_in_t)hook->callback)(uc, addr, 4, hook->user_data));
+            if (callback_ran) {
+                return ret;
+            }
         }
     }
 

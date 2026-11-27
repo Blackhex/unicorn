@@ -48,6 +48,8 @@ static inline int64_t get_clock_realtime(void)
 
 #else
 
+#include <pthread.h>
+#include <sched.h>
 #include <sys/time.h>
 #include "sys/mman.h"
 
@@ -64,6 +66,82 @@ static inline int64_t get_clock_realtime(void)
 
 const uint64_t code_start = 0x1000;
 const uint64_t code_len = 0x4000;
+
+#ifdef _WIN32
+typedef HANDLE test_thread_t;
+typedef LPTHREAD_START_ROUTINE test_thread_fn_t;
+#define TEST_THREAD_ENTRY DWORD WINAPI
+#define TEST_THREAD_RETURN return 0
+
+static bool test_thread_start(test_thread_t *thread, test_thread_fn_t entry,
+                              void *opaque)
+{
+    *thread = CreateThread(NULL, 0, entry, opaque, 0, NULL);
+    return *thread != NULL;
+}
+
+static void test_thread_join(test_thread_t thread)
+{
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+}
+
+static long test_atomic_load(volatile long *value)
+{
+    return InterlockedCompareExchange(value, 0, 0);
+}
+
+static void test_atomic_increment(volatile long *value)
+{
+    InterlockedIncrement(value);
+}
+
+static void test_atomic_store(volatile long *value, long desired)
+{
+    InterlockedExchange(value, desired);
+}
+
+static void test_thread_yield(void)
+{
+    SwitchToThread();
+}
+#else
+typedef pthread_t test_thread_t;
+typedef void *(*test_thread_fn_t)(void *);
+#define TEST_THREAD_ENTRY void *
+#define TEST_THREAD_RETURN return NULL
+
+static bool test_thread_start(test_thread_t *thread, test_thread_fn_t entry,
+                              void *opaque)
+{
+    return pthread_create(thread, NULL, entry, opaque) == 0;
+}
+
+static void test_thread_join(test_thread_t thread)
+{
+    pthread_join(thread, NULL);
+}
+
+static long test_atomic_load(volatile long *value)
+{
+    return __atomic_load_n(value, __ATOMIC_ACQUIRE);
+}
+
+static void test_atomic_increment(volatile long *value)
+{
+    __atomic_add_fetch(value, 1, __ATOMIC_ACQ_REL);
+}
+
+static void test_atomic_store(volatile long *value, long desired)
+{
+    __atomic_store_n(value, desired, __ATOMIC_RELEASE);
+}
+
+static void test_thread_yield(void)
+{
+    sched_yield();
+}
+#endif
 
 static void uc_common_setup(uc_engine **uc, uc_arch arch, uc_mode mode,
                             const char *code, uint64_t size)
@@ -462,6 +540,221 @@ static void test_uc_hook_suspend_invalid_handle(void)
     OK(uc_close(uc));
 }
 
+struct hook_in_state {
+    uint32_t value;
+    size_t calls;
+};
+
+static uint32_t test_uc_hook_in_cb(uc_engine *uc, uint32_t port, int size,
+                                   void *user_data)
+{
+    struct hook_in_state *state = user_data;
+    state->calls++;
+    return state->value;
+}
+
+static void test_uc_hook_suspend_skips_in_result(void)
+{
+    uc_engine *uc;
+    char code[] =
+        "\xba\x34\x12\x00\x00" // mov edx, 0x1234
+        "\xec";                // in al, dx
+    uc_hook suspended_hook, active_hook;
+    struct hook_in_state suspended = {0x11, 0};
+    struct hook_in_state active = {0x5a, 0};
+    uint32_t eax = 0;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_hook_add(uc, &suspended_hook, UC_HOOK_INSN, test_uc_hook_in_cb,
+                   &suspended, 1, 0, UC_X86_INS_IN));
+    OK(uc_hook_add(uc, &active_hook, UC_HOOK_INSN, test_uc_hook_in_cb, &active,
+                   1, 0, UC_X86_INS_IN));
+    OK(uc_hook_suspend(uc, suspended_hook));
+
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+
+    TEST_CHECK(suspended.calls == 0);
+    TEST_CHECK(active.calls == 1);
+    TEST_CHECK((eax & 0xff) == active.value);
+
+    OK(uc_close(uc));
+}
+
+static bool test_uc_hook_unmapped_cb(uc_engine *uc, uc_mem_type type,
+                                     uint64_t address, int size, int64_t value,
+                                     void *user_data)
+{
+    size_t *calls = user_data;
+    (*calls)++;
+    return true;
+}
+
+static void test_uc_hook_suspend_does_not_handle_unmapped_memory(void)
+{
+    uc_engine *uc;
+    char code[] = "\xa1\x00\x00\x20\x00"; // mov eax, dword ptr [0x200000]
+    uc_hook hook;
+    size_t calls = 0;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ_UNMAPPED,
+                   test_uc_hook_unmapped_cb, &calls, 1, 0));
+    OK(uc_hook_suspend(uc, hook));
+
+    uc_assert_err(
+        UC_ERR_READ_UNMAPPED,
+        uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(calls == 0);
+
+    OK(uc_close(uc));
+}
+
+static bool test_uc_hook_tlb_fill_cb(uc_engine *uc, uint64_t vaddr,
+                                     uc_mem_type type, uc_tlb_entry *result,
+                                     void *user_data)
+{
+    size_t *calls = user_data;
+    (*calls)++;
+    result->paddr = vaddr;
+    result->perms = UC_PROT_ALL;
+    return true;
+}
+
+static void test_uc_hook_suspend_uses_default_tlb(void)
+{
+    uc_engine *uc;
+    char code[] = "\x90";
+    uc_hook hook;
+    size_t calls = 0;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, test_uc_hook_tlb_fill_cb,
+                   &calls, 1, 0));
+    OK(uc_hook_suspend(uc, hook));
+
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(calls == 0);
+
+    OK(uc_close(uc));
+}
+
+enum close_race_operation {
+    CLOSE_RACE_EMULATE,
+    CLOSE_RACE_SUSPEND,
+    CLOSE_RACE_RESUME,
+    CLOSE_RACE_QUERY,
+    CLOSE_RACE_DELETE,
+};
+
+struct close_race_state {
+    uc_engine *uc;
+    uc_hook hook;
+    enum close_race_operation operation;
+    volatile long ready;
+    volatile long start;
+    uc_err operation_result;
+    uc_err close_result;
+};
+
+static void test_close_race_wait(struct close_race_state *state)
+{
+    test_atomic_increment(&state->ready);
+    while (!test_atomic_load(&state->start)) {
+        test_thread_yield();
+    }
+}
+
+static TEST_THREAD_ENTRY test_close_race_operation_thread(void *opaque)
+{
+    struct close_race_state *state = opaque;
+    bool suspended;
+
+    test_close_race_wait(state);
+    switch (state->operation) {
+    case CLOSE_RACE_EMULATE:
+        state->operation_result =
+            uc_emu_start(state->uc, code_start, code_start + 2, 0, 10000);
+        break;
+    case CLOSE_RACE_SUSPEND:
+        state->operation_result = uc_hook_suspend(state->uc, state->hook);
+        break;
+    case CLOSE_RACE_RESUME:
+        state->operation_result = uc_hook_resume(state->uc, state->hook);
+        break;
+    case CLOSE_RACE_QUERY:
+        state->operation_result =
+            uc_hook_is_suspended(state->uc, state->hook, &suspended);
+        break;
+    case CLOSE_RACE_DELETE:
+        state->operation_result = uc_hook_del(state->uc, state->hook);
+        break;
+    }
+
+    TEST_THREAD_RETURN;
+}
+
+static TEST_THREAD_ENTRY test_close_race_close_thread(void *opaque)
+{
+    struct close_race_state *state = opaque;
+
+    test_close_race_wait(state);
+    state->close_result = uc_close(state->uc);
+    TEST_THREAD_RETURN;
+}
+
+static void test_uc_hook_close_race(void)
+{
+    const enum close_race_operation operations[] = {
+        CLOSE_RACE_EMULATE, CLOSE_RACE_SUSPEND, CLOSE_RACE_RESUME,
+        CLOSE_RACE_QUERY,   CLOSE_RACE_DELETE,
+    };
+    char code[] = "\xeb\xfe"; // jmp $
+
+    for (size_t i = 0; i < 40; i++) {
+        struct close_race_state state = {
+            NULL, 0, operations[i % 5], 0, 0, UC_ERR_OK, UC_ERR_OK,
+        };
+        test_thread_t operation_thread, close_thread;
+        size_t calls = 0;
+
+        uc_common_setup(&state.uc, UC_ARCH_X86, UC_MODE_32, code,
+                        sizeof(code) - 1);
+        OK(uc_hook_add(state.uc, &state.hook, UC_HOOK_CODE,
+                       test_uc_hook_count_cb, &calls, 1, 0));
+        if (state.operation == CLOSE_RACE_EMULATE ||
+            state.operation == CLOSE_RACE_RESUME) {
+            OK(uc_hook_suspend(state.uc, state.hook));
+        }
+
+        TEST_ASSERT(test_thread_start(&operation_thread,
+                                      test_close_race_operation_thread,
+                                      &state));
+        TEST_ASSERT(test_thread_start(&close_thread, test_close_race_close_thread,
+                                      &state));
+        while (test_atomic_load(&state.ready) != 2) {
+            test_thread_yield();
+        }
+        test_atomic_store(&state.start, 1);
+        test_thread_join(operation_thread);
+        test_thread_join(close_thread);
+
+        TEST_CHECK(state.close_result == UC_ERR_OK);
+        if (state.operation == CLOSE_RACE_DELETE) {
+            TEST_CHECK(state.operation_result == UC_ERR_OK);
+        } else if (state.operation == CLOSE_RACE_EMULATE) {
+            TEST_CHECK(state.operation_result == UC_ERR_OK ||
+                       state.operation_result == UC_ERR_HANDLE);
+            TEST_CHECK(calls == 0);
+        } else {
+            TEST_CHECK(state.operation_result == UC_ERR_OK ||
+                       state.operation_result == UC_ERR_HOOK);
+        }
+    }
+}
+
 static void test_uc_emu_stop_set_ip_callback(uc_engine *uc, uint64_t address,
                                              uint32_t size, void *userdata)
 {
@@ -580,6 +873,13 @@ TEST_LIST = {
      test_uc_hook_suspend_preserves_order},
     {"test_uc_hook_suspend_invalid_handle",
      test_uc_hook_suspend_invalid_handle},
+    {"test_uc_hook_suspend_skips_in_result",
+     test_uc_hook_suspend_skips_in_result},
+    {"test_uc_hook_suspend_does_not_handle_unmapped_memory",
+     test_uc_hook_suspend_does_not_handle_unmapped_memory},
+    {"test_uc_hook_suspend_uses_default_tlb",
+     test_uc_hook_suspend_uses_default_tlb},
+    {"test_uc_hook_close_race", test_uc_hook_close_race},
     {"test_uc_emu_stop_set_ip", test_uc_emu_stop_set_ip},
     {"test_tlb_clear", test_tlb_clear},
     {"test_noexec", test_noexec},

@@ -378,12 +378,22 @@ typedef struct {
     uc_hook code_hook;
     bool nested;
     bool returned;
+    size_t code_calls;
     size_t outer_blocks;
+    uint64_t outer_address;
+    uint32_t outer_size;
     uint64_t inner_address;
     uint32_t inner_size;
     uc_err nested_error;
     uint64_t nested_pc;
 } nested_block_state;
+
+static void test_arm64_nested_count_code_cb(uc_engine *uc, uint64_t address,
+                                            uint32_t size, void *data)
+{
+    nested_block_state *state = data;
+    state->code_calls++;
+}
 
 static void test_arm64_nested_count_block_cb(uc_engine *uc, uint64_t addr,
                                              uint32_t size, void *data)
@@ -395,6 +405,8 @@ static void test_arm64_nested_count_block_cb(uc_engine *uc, uint64_t addr,
         if (addr != code_start) {
             return;
         }
+        state->outer_address = addr;
+        state->outer_size = size;
         state->nested = true;
         TEST_CHECK(uc_hook_suspend(uc, state->code_hook) == UC_ERR_OK);
         state->nested_error =
@@ -403,7 +415,6 @@ static void test_arm64_nested_count_block_cb(uc_engine *uc, uint64_t addr,
                        uc, UC_ARM64_REG_PC, &state->nested_pc) == UC_ERR_OK);
         TEST_CHECK(uc_hook_resume(uc, state->code_hook) == UC_ERR_OK);
         state->returned = true;
-        TEST_CHECK(uc_emu_stop(uc) == UC_ERR_OK);
         return;
     }
 
@@ -438,20 +449,90 @@ static void test_arm64_nested_count_bounds_translation_block(void)
 
     uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, 64,
                     UC_CPU_ARM64_A72);
-    OK(uc_hook_add(uc, &state.code_hook, UC_HOOK_CODE, NULL, NULL, 1, 0));
+    OK(uc_hook_add(uc, &state.code_hook, UC_HOOK_CODE,
+                   test_arm64_nested_count_code_cb, &state, 1, 0));
     OK(uc_hook_add(uc, &block_hook, UC_HOOK_BLOCK,
                    test_arm64_nested_count_block_cb, &state, 1, 0));
 
     OK(uc_emu_start(uc, code_start, code_start + 64, 0, 1));
 
     TEST_CHECK(state.outer_blocks == 1);
+    TEST_CHECK(state.outer_address == code_start);
+    TEST_CHECK(state.outer_size == 4);
     TEST_CHECK(state.nested_error == UC_ERR_OK);
     TEST_CHECK(state.inner_address == code_start);
     TEST_CHECK(state.inner_size == 8);
     TEST_CHECK(state.nested_pc == code_start + 8);
+    TEST_CHECK(state.code_calls == 1);
     TEST_CHECK(state.returned);
+    bool suspended;
+    OK(uc_hook_is_suspended(uc, state.code_hook, &suspended));
+    TEST_CHECK(!suspended);
+    uint64_t final_pc;
+    OK(uc_reg_read(uc, UC_ARM64_REG_PC, &final_pc));
+    TEST_CHECK(final_pc == code_start + 4);
     OK(uc_hook_del(uc, block_hook));
     OK(uc_hook_del(uc, state.code_hook));
+    OK(uc_close(uc));
+}
+
+typedef struct {
+    uint64_t *address;
+    uint32_t *size;
+} block_capture;
+
+static void test_arm64_capture_block(uc_engine *engine, uint64_t block_address,
+                                     uint32_t block_size, void *user_data)
+{
+    block_capture *captured = user_data;
+    *captured->address = block_address;
+    *captured->size = block_size;
+}
+
+static void test_arm64_same_count_respects_nested_until(void)
+{
+    uc_engine *uc;
+    uc_hook block_hook;
+    uint64_t address = 0;
+    uint32_t size = 0;
+    const char code[] =
+        "\x1f\x20\x03\xd5"
+        "\x1f\x20\x03\xd5"
+        "\x1f\x20\x03\xd5"
+        "\x1f\x20\x03\xd5";
+
+    block_capture capture = {&address, &size};
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code,
+                    sizeof(code) - 1, UC_CPU_ARM64_A72);
+    OK(uc_hook_add(uc, &block_hook, UC_HOOK_BLOCK, test_arm64_capture_block,
+                   &capture, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + 16, 0, 4));
+    TEST_CHECK(size == 16);
+    uint64_t pc = code_start;
+    OK(uc_reg_write(uc, UC_ARM64_REG_PC, &pc));
+    address = 0;
+    size = 0;
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 4));
+    TEST_CHECK(address == code_start);
+    TEST_CHECK(size == 8);
+    OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    TEST_CHECK(pc == code_start + 8);
+    address = 0;
+    size = 0;
+    OK(uc_emu_start(uc, code_start, code_start + 16, 0, 2));
+    TEST_CHECK(address == code_start);
+    TEST_CHECK(size == 8);
+    OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    TEST_CHECK(pc == code_start + 8);
+    address = 0;
+    size = 0;
+    OK(uc_emu_start(uc, code_start, code_start + 16, 0, 0));
+    TEST_CHECK(address == code_start);
+    TEST_CHECK(size == 16);
+    OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    TEST_CHECK(pc == code_start + 16);
+    OK(uc_hook_del(uc, block_hook));
     OK(uc_close(uc));
 }
 
@@ -833,6 +914,8 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
              {"test_arm64_block_sync_pc", test_arm64_block_sync_pc},
              {"test_arm64_nested_count_bounds_translation_block",
               test_arm64_nested_count_bounds_translation_block},
+             {"test_arm64_same_count_respects_nested_until",
+              test_arm64_same_count_respects_nested_until},
              {"test_arm64_block_invalid_mem_read_write_sync",
               test_arm64_block_invalid_mem_read_write_sync},
              {"test_arm64_mmu", test_arm64_mmu},

@@ -1096,6 +1096,8 @@ static bool tb_cmp(struct uc_struct *uc, const void *ap, const void *bp)
         a->flags == b->flags &&
         (tb_cflags(a) & CF_HASH_MASK) == (tb_cflags(b) & CF_HASH_MASK) &&
         a->trace_vcpu_dstate == b->trace_vcpu_dstate &&
+        a->translation_exit == b->translation_exit &&
+        a->exits_version == b->exits_version &&
         a->page_addr[0] == b->page_addr[0] &&
         a->page_addr[1] == b->page_addr[1];
 }
@@ -1177,6 +1179,8 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
                    tb->cs_base == cs_base &&
                    tb->flags == flags &&
                    tb->trace_vcpu_dstate == *cpu->trace_dstate &&
+                   tb->translation_exit == uc_current_exit(uc) &&
+                   tb->exits_version == uc->exits_version &&
                    (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
 
         tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
@@ -1694,9 +1698,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
                               uint32_t flags, int cflags)
 {
-#ifdef TARGET_ARM
     struct uc_struct *uc = cpu->uc;
-#endif
     TCGContext *tcg_ctx = cpu->uc->tcg_ctx;
     CPUArchState *env = cpu->env_ptr;
     TranslationBlock *tb, *existing_tb;
@@ -1749,6 +1751,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->cflags = cflags;
     tb->orig_tb = NULL;
     tb->trace_vcpu_dstate = *cpu->trace_dstate;
+    tb->translation_exit = uc_current_exit(uc);
+    tb->exits_version = uc->exits_version;
     tcg_ctx->tb_cflags = cflags;
  tb_overflow:
 

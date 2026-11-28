@@ -145,6 +145,8 @@ struct tb_desc {
     uint32_t flags;
     uint32_t cf_mask;
     uint32_t trace_vcpu_dstate;
+    uint64_t translation_exit;
+    uint64_t exits_version;
 };
 
 static bool tb_lookup_cmp(struct uc_struct *uc, const void *p, const void *d)
@@ -157,6 +159,8 @@ static bool tb_lookup_cmp(struct uc_struct *uc, const void *p, const void *d)
         tb->cs_base == desc->cs_base &&
         tb->flags == desc->flags &&
         tb->trace_vcpu_dstate == desc->trace_vcpu_dstate &&
+        tb->translation_exit == desc->translation_exit &&
+        tb->exits_version == desc->exits_version &&
         (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == desc->cf_mask) {
         /* check next page if needed */
         if (tb->page_addr[1] == -1) {
@@ -189,6 +193,8 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
     desc.flags = flags;
     desc.cf_mask = cf_mask;
     desc.trace_vcpu_dstate = *cpu->trace_dstate;
+    desc.translation_exit = uc_current_exit(uc);
+    desc.exits_version = uc->exits_version;
     desc.pc = pc;
     phys_pc = get_page_addr_code(desc.env, pc);
     if (phys_pc == -1) {
@@ -599,6 +605,11 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
         while (!cpu_handle_interrupt(cpu, &last_tb)) {
             uint32_t cflags = cpu->cflags_next_tb;
             TranslationBlock *tb;
+
+            if (uc_emu_count_exhausted(uc)) {
+                uc_emu_stop(uc);
+                break;
+            }
 
             /* When requested, use an exact setting for cflags for the next
                execution.  This is used for icount, precise smc, and stop-

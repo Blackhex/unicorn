@@ -321,6 +321,8 @@ struct TranslationBlock {
 
     /* Per-vCPU dynamic tracing state used to generate this TB */
     uint32_t trace_vcpu_dstate;
+    uint64_t translation_exit;
+    uint64_t exits_version;
 
     struct tb_tc tc;
 

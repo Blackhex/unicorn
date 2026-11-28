@@ -389,8 +389,8 @@ struct uc_struct {
     // hook to count number of instructions for uc_emu_start()
     uc_hook count_hook;
 
-    size_t emu_counter; // current counter of uc_emu_start()
-    size_t emu_count;   // save counter of uc_emu_start()
+    size_t emu_counter[UC_MAX_NESTED_LEVEL];
+    size_t emu_count[UC_MAX_NESTED_LEVEL];
 
     int size_recur_mem; // size for mem access when in a recursive call
 
@@ -409,6 +409,7 @@ struct uc_struct {
     int invalid_error;     // invalid memory code: 1 = READ, 2 = WRITE, 3 = CODE
 
     int use_exits;
+    uint64_t exits_version;
     uint64_t exits[UC_MAX_NESTED_LEVEL]; // When multiple exits is not enabled.
     GTree *ctl_exits; // addresses where emulation stops (@until param of
                       // uc_emu_start()) Also see UC_CTL_USE_EXITS for more
@@ -517,6 +518,21 @@ static inline void uc_add_exit(uc_engine *uc, uint64_t addr)
     uint64_t *new_exit = g_malloc(sizeof(uint64_t));
     *new_exit = addr;
     g_tree_insert(uc->ctl_exits, (gpointer)new_exit, (gpointer)1);
+}
+
+static inline bool uc_emu_count_exhausted(const uc_engine *uc)
+{
+    int level = uc->nested_level - 1;
+    return level >= 0 && uc->emu_count[level] != 0 &&
+           uc->emu_counter[level] >= uc->emu_count[level];
+}
+
+static inline uint64_t uc_current_exit(const uc_engine *uc)
+{
+    if (uc->use_exits || uc->nested_level <= 0) {
+        return 0;
+    }
+    return uc->exits[uc->nested_level - 1];
 }
 
 // This function has to exist since we would like to accept uint32_t or

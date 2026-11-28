@@ -1345,12 +1345,16 @@ static void enable_emu_timer(uc_engine *uc, uint64_t timeout)
 static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
                           void *user_data)
 {
-    // count this instruction. ah ah ah.
-    uc->emu_counter++;
-    // printf(":: emu counter = %u, at %lx\n", uc->emu_counter, address);
+    int level = uc->nested_level - 1;
+    if (level < 0) {
+        return;
+    }
+    uc->emu_counter[level]++;
+    // printf(":: emu counter = %u, at %lx\n", uc->emu_counter[level], address);
 
-    if (uc->emu_counter > uc->emu_count) {
-        // printf(":: emu counter = %u, stop emulation\n", uc->emu_counter);
+    if (uc->emu_count[level] != 0 &&
+        uc->emu_counter[level] > uc->emu_count[level]) {
+        // printf(":: emu counter = %u, stop emulation\n", uc->emu_counter[level]);
         uc_emu_stop(uc);
     }
 }
@@ -1384,13 +1388,17 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                     uint64_t timeout, size_t count)
 {
     uc_err err;
+    bool nested = uc->nested_level != 0;
+    bool parent_stop_request = uc->stop_request;
+    int32_t parent_exit_request =
+        uc->cpu == NULL ? 0 : uc->cpu->exit_request;
+    int32_t parent_tcg_exit_req =
+        uc->cpu == NULL ? 0 : uc->cpu->tcg_exit_req;
 
     if (!engine_lifetime_acquire(uc)) {
         return UC_ERR_HANDLE;
     }
 
-    // reset the counter
-    uc->emu_counter = 0;
     uc->invalid_error = UC_ERR_OK;
     uc->emulation_done = false;
     uc->size_recur_mem = 0;
@@ -1418,6 +1426,9 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         return UC_ERR_RESOURCE;
     }
     uc->nested_level++;
+    int emulation_level = uc->nested_level - 1;
+    uc->emu_counter[emulation_level] = 0;
+    uc->emu_count[emulation_level] = count;
 
     uint32_t begin_pc32 = READ_DWORD(begin);
     switch (uc->arch) {
@@ -1509,13 +1520,9 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     uc->skip_sync_pc_on_exit = false;
     uc->stop_request = false;
 
-    uc->emu_count = count;
-    if (count > 0) {
-        uint32_t count_cflags = (uint32_t)MIN(count, CF_COUNT_MASK);
-        uc->cpu->cflags_next_tb = count_cflags;
-    }
+    uint32_t previous_cflags = uc->cpu->cflags_next_tb;
     // remove count hook if counting isn't necessary
-    if (count <= 0 && uc->count_hook != 0) {
+    if (count <= 0 && uc->nested_level == 1 && uc->count_hook != 0) {
         uc_hook_del(uc, uc->count_hook);
         uc->count_hook = 0;
 
@@ -1542,6 +1549,14 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
             return err;
         }
     }
+    if (count > 0) {
+        uint32_t count_cflags = (uint32_t)MIN(count, CF_COUNT_MASK);
+        uint32_t cflags = previous_cflags == (uint32_t)-1
+                              ? 0
+                              : previous_cflags;
+        uc->cpu->cflags_next_tb =
+            (cflags & ~CF_COUNT_MASK) | count_cflags;
+    }
 
     // If UC_CTL_UC_USE_EXITS is set, then the @until param won't have any
     // effect. This is designed for the backward compatibility.
@@ -1554,6 +1569,16 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     }
 
     uc->vm_start(uc);
+
+    if (count > 0) {
+        uc->cpu->cflags_next_tb = previous_cflags;
+    }
+
+    if (nested) {
+        uc->stop_request = parent_stop_request;
+        uc->cpu->exit_request = parent_exit_request;
+        uc->cpu->tcg_exit_req = parent_tcg_exit_req;
+    }
 
     uc->nested_level--;
 
@@ -3209,6 +3234,7 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
             uc->use_exits = use_exits;
+        uc->exits_version++;
         } else {
             err = UC_ERR_ARG;
         }
@@ -3259,6 +3285,7 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
             for (size_t i = 0; i < cnt; i++) {
                 uc_add_exit(uc, exits[i]);
             }
+            uc->exits_version++;
         } else {
             err = UC_ERR_ARG;
         }

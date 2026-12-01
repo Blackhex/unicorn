@@ -174,6 +174,7 @@ void HELPER(check_exit_request)(void *p, uint32_t flags) {
     uc_engine *uc = p;
     bool mid_insn = flags & UC_EXIT_CHECK_MID_INSN;
     bool after_block_hook = flags & UC_EXIT_CHECK_AFTER_BLOCK_HOOK;
+    bool insn_boundary = flags & UC_EXIT_CHECK_INSN_BOUNDARY;
     uint32_t in_delay_slot = flags & ~UC_EXIT_CHECK_MARKERS;
 
     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
@@ -195,16 +196,26 @@ void HELPER(check_exit_request)(void *p, uint32_t flags) {
         }
         uc->cpu->tcg_exit_req = 0;
         uc->exit_change_pending = false;
-        // Restarting this TB start for an exit change must not repeat the
-        // block callbacks that already ran for this entry.
-        uc->block_hooks_done = after_block_hook && exit_change_only;
-        uc->block_hooks_done_pc = uc->block_dispatch_pc;
+        uc->block_hooks_done = false;
 
         if (uc->skip_sync_pc_on_exit) {
             uc->skip_sync_pc_on_exit = false;
             cpu_loop_exit(uc->cpu);
-        } else {
-            cpu_loop_exit_restore(uc->cpu, GETPC());
         }
+        cpu_restore_state(uc->cpu, GETPC(), true);
+        // Restarting for an exit change continues the current block entry:
+        // its block callbacks already ran, either just before this TB start
+        // or at the start of the block this instruction belongs to.
+        if (exit_change_only && after_block_hook) {
+            uc_block_entry_continues(uc, uc->block_dispatch_pc);
+        } else if (exit_change_only && insn_boundary) {
+            target_ulong pc, cs_base;
+            uint32_t tb_flags;
+
+            cpu_get_tb_cpu_state((CPUArchState *)uc->cpu->env_ptr, &pc,
+                                 &cs_base, &tb_flags);
+            uc_block_entry_continues(uc, pc);
+        }
+        cpu_loop_exit(uc->cpu);
     }
 }

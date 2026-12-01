@@ -421,6 +421,11 @@ struct uc_struct {
     bool block_hooks_done;
     uint64_t block_hooks_done_pc;
     uint64_t block_dispatch_pc; // address of the latest block dispatch
+    // A precise SMC restart retries the store at smc_retry_pc in its own TB;
+    // a fall-through below smc_block_end continues the same block entry.
+    bool smc_retry_pending;
+    uint64_t smc_retry_pc;
+    uint64_t smc_block_end;
     // Last instruction charged by the count hook, per nested level.
     bool emu_charge_open[UC_MAX_NESTED_LEVEL];
     uint64_t emu_charge_address[UC_MAX_NESTED_LEVEL];
@@ -566,8 +571,19 @@ static inline bool uc_emu_count_exhausted(const uc_engine *uc)
     (UC_EXIT_CHECK_AFTER_ACCESS | UC_EXIT_CHECK_AFTER_HOOK)
 // Marks the TB-start check of a TB whose block hooks run just before it.
 #define UC_EXIT_CHECK_AFTER_BLOCK_HOOK 0x10000000u
+// Marks the instruction-boundary check emitted before an instruction's hooks.
+#define UC_EXIT_CHECK_INSN_BOUNDARY 0x08000000u
 #define UC_EXIT_CHECK_MARKERS                                                  \
-    (UC_EXIT_CHECK_MID_INSN | UC_EXIT_CHECK_AFTER_BLOCK_HOOK)
+    (UC_EXIT_CHECK_MID_INSN | UC_EXIT_CHECK_AFTER_BLOCK_HOOK |                \
+     UC_EXIT_CHECK_INSN_BOUNDARY)
+
+// Execution restarts at @pc as a continuation of the current block entry, so
+// the block dispatch of the TB retranslated at @pc must not fire callbacks.
+static inline void uc_block_entry_continues(uc_engine *uc, uint64_t pc)
+{
+    uc->block_hooks_done = true;
+    uc->block_hooks_done_pc = pc;
+}
 
 // Block dispatch at @address: false when its callbacks already ran for this
 // block entry before an exit change restarted the TB (one-shot token).

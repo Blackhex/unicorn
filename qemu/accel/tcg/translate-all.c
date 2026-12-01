@@ -1980,6 +1980,12 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
         page_collection_unlock(pages);
         // Unicorn: the restarted instruction is counted again by its retry.
         uc_emu_count_refund_restart(uc, current_pc);
+        // Unicorn: the retry and the rest of the original block continue the
+        // current block entry; their TBs must not fire block callbacks.
+        uc_block_entry_continues(uc, current_pc);
+        uc->smc_retry_pending = true;
+        uc->smc_retry_pc = current_pc;
+        uc->smc_block_end = current_tb->pc + current_tb->size;
         /* Force execution of one insn next time.  */
         cpu->cflags_next_tb = 1 | curr_cflags();
         mmap_unlock();

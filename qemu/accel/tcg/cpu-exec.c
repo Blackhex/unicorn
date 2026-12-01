@@ -565,6 +565,25 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 }
 
 /* main execution loop */
+// Unicorn: the first TB after a precise SMC restart is the one-instruction
+// retry; its fall-through inside the original block continues the same block
+// entry.
+static void uc_smc_retry_done(struct uc_struct *uc, CPUState *cpu,
+                              TranslationBlock *tb)
+{
+    target_ulong pc, cs_base;
+    uint32_t flags;
+
+    uc->smc_retry_pending = false;
+    if (tb->pc != uc->smc_retry_pc || (tb_cflags(tb) & CF_COUNT_MASK) != 1) {
+        return;
+    }
+    cpu_get_tb_cpu_state((CPUArchState *)cpu->env_ptr, &pc, &cs_base, &flags);
+    if (pc == tb->pc + tb->size && pc < uc->smc_block_end) {
+        uc_block_entry_continues(uc, pc);
+    }
+}
+
 int cpu_exec(struct uc_struct *uc, CPUState *cpu)
 {
     CPUClass *cc = CPU_GET_CLASS(cpu);
@@ -640,6 +659,9 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 continue;
             }
             cpu_loop_exec_tb(cpu, tb, &last_tb, &tb_exit);
+            if (unlikely(uc->smc_retry_pending)) {
+                uc_smc_retry_done(uc, cpu, tb);
+            }
             /* Try to align the host and virtual clocks
                if the guest is in advance */
             // align_clocks(&sc, cpu);

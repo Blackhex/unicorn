@@ -1835,6 +1835,214 @@ static void test_arm64_enable_exits_from_hook_next_block(void)
     OK(uc_close(uc));
 }
 
+enum {
+    CONT_CODE_ONCE,  // code hook at hook_at sets the exits once
+    CONT_CODE_LOOP,  // code hook at the loop head sets the exits every pass
+    CONT_MEM,        // memory hook of a mid-block str sets the exits once
+    CONT_CHILD,      // code hook at hook_at runs a child that sets the exits
+};
+
+typedef struct {
+    uint64_t addresses[16];
+    size_t blocks;
+} block_list;
+
+typedef struct {
+    int kind;
+    uint64_t hook_at;
+    bool done;
+    uc_err child_error;
+} continuation_state;
+
+static void test_arm64_record_block(uc_engine *uc, uint64_t address,
+                                    uint32_t size, void *data)
+{
+    block_list *list = data;
+    if (list->blocks < 16) {
+        list->addresses[list->blocks] = address;
+    }
+    list->blocks++;
+}
+
+static void test_arm64_continuation_set_exits(uc_engine *uc, uint64_t exit)
+{
+    TEST_CHECK(uc_ctl_set_exits(uc, &exit, 1) == UC_ERR_OK);
+}
+
+static void test_arm64_continuation_code_cb(uc_engine *uc, uint64_t address,
+                                            uint32_t size, void *data)
+{
+    continuation_state *state = data;
+
+    if (state->kind == CONT_CODE_LOOP) {
+        test_arm64_continuation_set_exits(uc, code_start + 12);
+        return;
+    }
+    if (state->done) {
+        return;
+    }
+    state->done = true;
+    if (state->kind == CONT_CHILD) {
+        state->child_error = uc_emu_start(uc, code_start + 0x100, 0, 0, 1);
+    } else {
+        test_arm64_continuation_set_exits(uc, code_start + 16);
+    }
+}
+
+static void test_arm64_continuation_child_cb(uc_engine *uc, uint64_t address,
+                                             uint32_t size, void *data)
+{
+    test_arm64_continuation_set_exits(uc, code_start + 16);
+}
+
+static void test_arm64_continuation_mem_cb(uc_engine *uc, uc_mem_type type,
+                                           uint64_t address, int size,
+                                           int64_t value, void *data)
+{
+    continuation_state *state = data;
+    if (!state->done) {
+        state->done = true;
+        test_arm64_continuation_set_exits(uc, code_start + 16);
+    }
+}
+
+// A hook changes the exits mid-block. The exit change restarts the TB at the
+// next instruction, which continues the same block entry: block callbacks
+// must fire only at real block starts, once per entry.
+static void test_arm64_continuation_case(int kind, uint64_t hook_at,
+                                         size_t count, size_t block_hooks,
+                                         uint64_t expected_x0,
+                                         uint64_t expected_pc,
+                                         size_t expected_blocks)
+{
+    uc_engine *uc;
+    uc_hook hooks[2], code_hook, extra_hook = 0;
+    block_list lists[2] = {{{0}}};
+    continuation_state state = {0};
+    uint64_t exits[1];
+    uint64_t x0 = 0, x1 = 5, pc;
+    uint64_t data = TEST_ARM64_DATA;
+    const char straight[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1
+        TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1 TEST_ARM64_BRK;
+    // add x0, #1; subs x1, x1, #1; b.ne code_start; brk
+    const char loop[] = TEST_ARM64_ADD_X0_1 "\x21\x04\x00\xf1"
+        "\xc1\xff\xff\x54" TEST_ARM64_BRK;
+    // add x0, #1; str x1, [x2]; add x0, #1; add x0, #1; brk
+    const char store[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_STR_X1_X2
+        TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1 TEST_ARM64_BRK;
+    const char child[] = TEST_ARM64_NOP;
+    const char *code = kind == CONT_CODE_LOOP ? loop
+                       : kind == CONT_MEM     ? store
+                                              : straight;
+    size_t code_size = kind == CONT_CODE_LOOP ? sizeof(loop) - 1
+                       : kind == CONT_MEM     ? sizeof(store) - 1
+                                              : sizeof(straight) - 1;
+
+    state.kind = kind;
+    state.hook_at = hook_at;
+    exits[0] = kind == CONT_CODE_LOOP ? code_start + 12 : code_start + 16;
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, code_size,
+                    UC_CPU_ARM64_A72);
+    OK(uc_mem_write(uc, code_start + 0x100, child, sizeof(child) - 1));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X1, &x1));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X2, &data));
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    for (size_t i = 0; i < block_hooks; i++) {
+        OK(uc_hook_add(uc, &hooks[i], UC_HOOK_BLOCK, test_arm64_record_block,
+                       &lists[i], code_start, code_start + 0xff));
+    }
+    if (kind == CONT_MEM) {
+        OK(uc_hook_add(uc, &code_hook, UC_HOOK_MEM_WRITE,
+                       test_arm64_continuation_mem_cb, &state, 1, 0));
+    } else {
+        OK(uc_hook_add(uc, &code_hook, UC_HOOK_CODE,
+                       test_arm64_continuation_code_cb, &state, hook_at,
+                       hook_at));
+    }
+    if (kind == CONT_CHILD) {
+        OK(uc_hook_add(uc, &extra_hook, UC_HOOK_CODE,
+                       test_arm64_continuation_child_cb, NULL,
+                       code_start + 0x100, code_start + 0x100));
+    }
+    OK(uc_emu_start(uc, code_start, 0, TEST_ARM64_RUN_BOUND_US, count));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    TEST_CHECK(test_arm64_query_timed_out(uc) == 0);
+    TEST_CHECK(x0 == expected_x0);
+    TEST_CHECK(pc == expected_pc);
+    TEST_MSG("x0 %" PRIu64 " pc 0x%" PRIx64, x0, pc);
+    if (kind == CONT_CHILD) {
+        TEST_CHECK(state.child_error == UC_ERR_OK);
+    }
+    for (size_t i = 0; i < block_hooks; i++) {
+        TEST_CHECK(lists[i].blocks == expected_blocks);
+        TEST_MSG("hook %zu blocks %zu: 0x%" PRIx64 " 0x%" PRIx64
+                 " 0x%" PRIx64,
+                 i, lists[i].blocks, lists[i].addresses[0],
+                 lists[i].addresses[1], lists[i].addresses[2]);
+        for (size_t b = 0; b < expected_blocks && b < 16; b++) {
+            TEST_CHECK(lists[i].addresses[b] == code_start);
+        }
+    }
+    if (extra_hook) {
+        OK(uc_hook_del(uc, extra_hook));
+    }
+    OK(uc_hook_del(uc, code_hook));
+    for (size_t i = 0; i < block_hooks; i++) {
+        OK(uc_hook_del(uc, hooks[i]));
+    }
+    OK(uc_close(uc));
+}
+
+static void test_arm64_continuation_straight(size_t block_hooks)
+{
+    const size_t counts[] = {0, 50};
+    const uint64_t hook_at[] = {code_start, code_start + 4};
+
+    for (size_t h = 0; h < 2; h++) {
+        for (size_t c = 0; c < 2; c++) {
+            test_arm64_continuation_case(CONT_CODE_ONCE, hook_at[h], counts[c],
+                                         block_hooks, 4, code_start + 16, 1);
+        }
+    }
+}
+
+static void test_arm64_exit_change_continues_block_inline(void)
+{
+    test_arm64_continuation_straight(1);
+}
+
+static void test_arm64_exit_change_continues_block_generic(void)
+{
+    test_arm64_continuation_straight(2);
+}
+
+static void test_arm64_exit_change_loop_blocks(void)
+{
+    for (size_t hooks = 1; hooks <= 2; hooks++) {
+        test_arm64_continuation_case(CONT_CODE_LOOP, code_start, 0, hooks, 5,
+                                     code_start + 12, 5);
+    }
+}
+
+static void test_arm64_mem_exit_change_continues_block(void)
+{
+    for (size_t hooks = 1; hooks <= 2; hooks++) {
+        test_arm64_continuation_case(CONT_MEM, 0, 0, hooks, 3,
+                                     code_start + 16, 1);
+    }
+}
+
+static void test_arm64_child_exit_change_continues_block(void)
+{
+    for (size_t hooks = 1; hooks <= 2; hooks++) {
+        test_arm64_continuation_case(CONT_CHILD, code_start + 4, 50, hooks, 4,
+                                     code_start + 16, 1);
+    }
+}
+
 static bool
 test_arm64_block_invalid_mem_read_write_sync_cb(uc_engine *uc, int type,
                                                 uint64_t address, int size,
@@ -2283,6 +2491,16 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
               test_arm64_linked_block_counts_with_exit_changes},
              {"test_arm64_enable_exits_from_hook_next_block",
               test_arm64_enable_exits_from_hook_next_block},
+             {"test_arm64_exit_change_continues_block_inline",
+              test_arm64_exit_change_continues_block_inline},
+             {"test_arm64_exit_change_continues_block_generic",
+              test_arm64_exit_change_continues_block_generic},
+             {"test_arm64_exit_change_loop_blocks",
+              test_arm64_exit_change_loop_blocks},
+             {"test_arm64_mem_exit_change_continues_block",
+              test_arm64_mem_exit_change_continues_block},
+             {"test_arm64_child_exit_change_continues_block",
+              test_arm64_child_exit_change_continues_block},
              {"test_arm64_block_invalid_mem_read_write_sync",
               test_arm64_block_invalid_mem_read_write_sync},
              {"test_arm64_mmu", test_arm64_mmu},

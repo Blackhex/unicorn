@@ -1437,6 +1437,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     bool parent_block_hooks_done = uc->block_hooks_done;
     uint64_t parent_block_hooks_done_pc = uc->block_hooks_done_pc;
     uint64_t parent_block_dispatch_pc = uc->block_dispatch_pc;
+    bool parent_smc_retry_pending = uc->smc_retry_pending;
     int32_t parent_exit_request =
         uc->cpu == NULL ? 0 : uc->cpu->exit_request;
     int32_t parent_tcg_exit_req =
@@ -1611,6 +1612,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 
     uc->exit_change_pending = false;
     uc->block_hooks_done = false;
+    uc->smc_retry_pending = false;
     uc->timed_out_level[emulation_level] = false;
     uc->level_done[emulation_level] = false;
 
@@ -1651,6 +1653,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         uc->block_hooks_done = parent_block_hooks_done;
         uc->block_hooks_done_pc = parent_block_hooks_done_pc;
         uc->block_dispatch_pc = parent_block_dispatch_pc;
+        uc->smc_retry_pending = parent_smc_retry_pending;
         // Exits changed by the child also invalidate the parent's TB.
         if (uc->exits_version != parent_exits_version) {
             uc->exit_change_pending = true;

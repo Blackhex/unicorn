@@ -95,7 +95,9 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
 static inline void check_exit_request_boundary(TCGContext *tcg_ctx)
 {
     if (tcg_ctx->uc->use_exits) {
+        tcg_ctx->exit_check_marker = UC_EXIT_CHECK_INSN_BOUNDARY;
         check_exit_request(tcg_ctx);
+        tcg_ctx->exit_check_marker = 0;
     }
 }
 

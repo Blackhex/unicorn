@@ -820,6 +820,77 @@ static void test_x86_combined_hook_skips_stale_exit_block(void)
     OK(uc_close(uc));
 }
 
+typedef struct {
+    uint64_t addresses[8];
+    size_t blocks;
+} x86_block_list;
+
+static void test_x86_record_block(uc_engine *uc, uint64_t address,
+                                  uint32_t size, void *data)
+{
+    x86_block_list *list = data;
+    if (list->blocks < 8) {
+        list->addresses[list->blocks] = address;
+    }
+    list->blocks++;
+}
+
+// Precise SMC restarts the store in a one-instruction TB and continues the
+// rest of the original block in a new TB; both continue one block entry.
+static void test_x86_smc_block_callbacks_case(size_t block_hooks)
+{
+    uc_engine *uc;
+    uc_hook hooks[2];
+    x86_block_list lists[2] = {{{0}}};
+    uint64_t stack_base = 0x20000;
+    uint64_t r_rsp;
+    uint64_t r_rax = 0;
+    uint64_t r_rip;
+    size_t timed_out = 0;
+    char code[] = "\x48\x89\x05\x10\x00\x00\x00\x66\xc7\x05\x00\x00\x00\x00\x48"
+                  "\x05\x8b\x80\x78\x56\x34\x12\xf4";
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, code, sizeof(code) - 1);
+    OK(uc_mem_map(uc, stack_base, 0x2000, UC_PROT_ALL));
+    r_rsp = stack_base + 0x1800;
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &r_rsp));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &r_rax));
+    for (size_t i = 0; i < block_hooks; i++) {
+        OK(uc_hook_add(uc, &hooks[i], UC_HOOK_BLOCK, test_x86_record_block,
+                       &lists[i], 1, 0));
+    }
+    OK(uc_emu_start(uc, code_start, -1, 10000000, 0));
+    OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &r_rax));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &r_rip));
+    TEST_CHECK(timed_out == 0);
+    TEST_CHECK(r_rax == 0x12345678);
+    TEST_CHECK(r_rip == code_start + 0x17);
+    TEST_MSG("rax 0x%" PRIx64 " rip 0x%" PRIx64, r_rax, r_rip);
+    for (size_t i = 0; i < block_hooks; i++) {
+        TEST_CHECK(lists[i].blocks == 1);
+        TEST_MSG("hook %zu blocks %zu: 0x%" PRIx64 " 0x%" PRIx64
+                 " 0x%" PRIx64,
+                 i, lists[i].blocks, lists[i].addresses[0],
+                 lists[i].addresses[1], lists[i].addresses[2]);
+        TEST_CHECK(lists[i].addresses[0] == code_start);
+    }
+    for (size_t i = 0; i < block_hooks; i++) {
+        OK(uc_hook_del(uc, hooks[i]));
+    }
+    OK(uc_close(uc));
+}
+
+static void test_x86_smc_block_callbacks_inline(void)
+{
+    test_x86_smc_block_callbacks_case(1);
+}
+
+static void test_x86_smc_block_callbacks_generic(void)
+{
+    test_x86_smc_block_callbacks_case(2);
+}
+
 static void test_x86_smc_mem_hook_callback(uc_engine *uc, uc_mem_type t,
                                            uint64_t addr, int size,
                                            uint64_t value, void *user_data)
@@ -2386,6 +2457,10 @@ TEST_LIST = {
      test_x86_mem_hook_exit_next_instruction},
     {"test_x86_combined_hook_skips_stale_exit_block",
      test_x86_combined_hook_skips_stale_exit_block},
+    {"test_x86_smc_block_callbacks_inline",
+     test_x86_smc_block_callbacks_inline},
+    {"test_x86_smc_block_callbacks_generic",
+     test_x86_smc_block_callbacks_generic},
     {"test_x86_smc_mem_hook", test_x86_smc_mem_hook},
     {"test_x86_mmio_uc_mem_rw", test_x86_mmio_uc_mem_rw},
     {"test_x86_sysenter", test_x86_sysenter},

@@ -604,7 +604,9 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
 
         while (!cpu_handle_interrupt(cpu, &last_tb)) {
             uint32_t cflags = cpu->cflags_next_tb;
+            bool exact_cflags = cflags != (uint32_t)-1;
             TranslationBlock *tb;
+            uint32_t count_cflags = uc_emu_count_cflags(uc);
 
             if (uc_emu_count_exhausted(uc)) {
                 uc_emu_stop(uc);
@@ -620,6 +622,9 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 cflags = curr_cflags();
             } else {
                 cpu->cflags_next_tb = -1;
+            }
+            if (!exact_cflags && count_cflags) {
+                cflags = (cflags & ~CF_COUNT_MASK) | count_cflags;
             }
 
             tb = tb_find(cpu, last_tb, tb_exit, cflags);

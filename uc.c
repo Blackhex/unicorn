@@ -1388,15 +1388,23 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                     uint64_t timeout, size_t count)
 {
     uc_err err;
+
+    if (!engine_lifetime_acquire(uc)) {
+        return UC_ERR_HANDLE;
+    }
+
     bool nested = uc->nested_level != 0;
     bool parent_stop_request = uc->stop_request;
+    bool parent_timed_out = uc->timed_out;
     int32_t parent_exit_request =
         uc->cpu == NULL ? 0 : uc->cpu->exit_request;
     int32_t parent_tcg_exit_req =
         uc->cpu == NULL ? 0 : uc->cpu->tcg_exit_req;
-
-    if (!engine_lifetime_acquire(uc)) {
-        return UC_ERR_HANDLE;
+    uint32_t parent_cflags = uc->cpu == NULL
+                                 ? (uint32_t)-1
+                                 : uc->cpu->cflags_next_tb;
+    if (nested && uc->cpu != NULL) {
+        uc->cpu->cflags_next_tb = -1;
     }
 
     uc->invalid_error = UC_ERR_OK;
@@ -1520,7 +1528,6 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     uc->skip_sync_pc_on_exit = false;
     uc->stop_request = false;
 
-    uint32_t previous_cflags = uc->cpu->cflags_next_tb;
     // remove count hook if counting isn't necessary
     if (count <= 0 && uc->nested_level == 1 && uc->count_hook != 0) {
         uc_hook_del(uc, uc->count_hook);
@@ -1549,15 +1556,6 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
             return err;
         }
     }
-    if (count > 0) {
-        uint32_t count_cflags = (uint32_t)MIN(count, CF_COUNT_MASK);
-        uint32_t cflags = previous_cflags == (uint32_t)-1
-                              ? 0
-                              : previous_cflags;
-        uc->cpu->cflags_next_tb =
-            (cflags & ~CF_COUNT_MASK) | count_cflags;
-    }
-
     // If UC_CTL_UC_USE_EXITS is set, then the @until param won't have any
     // effect. This is designed for the backward compatibility.
     if (!uc->use_exits) {
@@ -1570,14 +1568,19 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 
     uc->vm_start(uc);
 
-    if (count > 0) {
-        uc->cpu->cflags_next_tb = previous_cflags;
-    }
-
     if (nested) {
-        uc->stop_request = parent_stop_request;
-        uc->cpu->exit_request = parent_exit_request;
-        uc->cpu->tcg_exit_req = parent_tcg_exit_req;
+        if (uc->timed_out) {
+            uc->stop_request = true;
+            uc->cpu->exit_request = 1;
+            uc->cpu->tcg_exit_req = 1;
+            uc->cpu->icount_decr_ptr->u16.high = -1;
+        } else {
+            uc->timed_out = parent_timed_out;
+            uc->stop_request = parent_stop_request;
+            uc->cpu->exit_request = parent_exit_request;
+            uc->cpu->tcg_exit_req = parent_tcg_exit_req;
+        }
+        uc->cpu->cflags_next_tb = parent_cflags;
     }
 
     uc->nested_level--;
@@ -2581,6 +2584,11 @@ void helper_uc_tracecode_inline(void *handle, uint64_t address, uint32_t size,
     if (unlikely(uc->stop_request)) {
         return;
     }
+    if (hook->type == UC_HOOK_BLOCK &&
+        (uc_emu_count_exhausted(uc) || uc_addr_is_exit(uc, address))) {
+        uc_emu_stop(uc);
+        return;
+    }
 
     JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
         uc, address, size, hook->user_data));
@@ -2627,6 +2635,14 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
 {
     struct uc_struct *uc = handle;
     struct list_item *cur;
+
+    if ((index & UC_HOOK_IDX_MASK) == UC_HOOK_BLOCK_IDX) {
+        if (uc_emu_count_exhausted(uc) ||
+            uc_addr_is_exit(uc, (uint64_t)address)) {
+            uc_emu_stop(uc);
+            return;
+        }
+    }
     struct hook *hook;
     int hook_flags =
         index &
@@ -3145,6 +3161,31 @@ static inline gboolean uc_read_exit_iter(gpointer key, gpointer val,
     return false;
 }
 
+static gboolean uc_invalidate_exit_iter(gpointer key, gpointer val,
+                                        gpointer data)
+{
+    uc_engine *uc = data;
+    uint64_t exit = *(uint64_t *)key;
+
+    if (exit != 0 && uc->init_done) {
+        uc->uc_invalidate_tb(uc, exit, 1);
+    }
+    return false;
+}
+
+static void uc_invalidate_current_exits(uc_engine *uc)
+{
+    if (!uc->init_done) {
+        return;
+    }
+    g_tree_foreach(uc->ctl_exits, uc_invalidate_exit_iter, uc);
+    for (size_t index = 0; index < UC_MAX_NESTED_LEVEL; index++) {
+        if (uc->exits[index] != 0) {
+            uc->uc_invalidate_tb(uc, uc->exits[index], 1);
+        }
+    }
+}
+
 UNICORN_EXPORT
 uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
 {
@@ -3233,8 +3274,13 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
     case UC_CTL_UC_USE_EXITS: {
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
+        uc_invalidate_current_exits(uc);
             uc->use_exits = use_exits;
         uc->exits_version++;
+        if (uc->nested_level > 0 && !uc->emulation_done) {
+            uc->quit_request = true;
+            break_translation_loop(uc);
+        }
         } else {
             err = UC_ERR_ARG;
         }
@@ -3280,12 +3326,18 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
             uint64_t *exits = va_arg(args, uint64_t *);
             size_t cnt = va_arg(args, size_t);
 
+            g_tree_foreach(uc->ctl_exits, uc_invalidate_exit_iter, uc);
             g_tree_remove_all(uc->ctl_exits);
 
             for (size_t i = 0; i < cnt; i++) {
                 uc_add_exit(uc, exits[i]);
             }
+            g_tree_foreach(uc->ctl_exits, uc_invalidate_exit_iter, uc);
             uc->exits_version++;
+            if (uc->nested_level > 0 && !uc->emulation_done) {
+                uc->quit_request = true;
+                break_translation_loop(uc);
+            }
         } else {
             err = UC_ERR_ARG;
         }

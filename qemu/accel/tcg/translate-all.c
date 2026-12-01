@@ -1120,6 +1120,10 @@ static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t l
 {
     tb_page_addr_t start, end;
 
+    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
+        return;
+    }
+
     uc->nested_level++;
     if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
         // We a get cpu fault in get_page_addr_code, ignore it.
@@ -1161,6 +1165,10 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
 
     if (cflags == -1) {
         cflags = curr_cflags();
+    }
+    uint32_t count_cflags = uc_emu_count_cflags(uc);
+    if (count_cflags) {
+        cflags = (cflags & ~CF_COUNT_MASK) | count_cflags;
     }
 
     cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);

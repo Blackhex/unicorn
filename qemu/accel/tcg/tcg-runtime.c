@@ -152,8 +152,13 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     target_ulong cs_base, pc;
     uint32_t flags;
     struct uc_struct *uc = (struct uc_struct *)cpu->uc;
+    uint32_t cflags = curr_cflags();
+    uint32_t count_cflags = uc_emu_count_cflags(uc);
 
-    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, curr_cflags());
+    if (count_cflags) {
+        cflags = (cflags & ~CF_COUNT_MASK) | count_cflags;
+    }
+    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cflags);
     if (tb == NULL) {
         return uc->tcg_ctx->code_gen_epilogue;
     }

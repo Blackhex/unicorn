@@ -379,6 +379,7 @@ typedef struct {
     bool nested;
     bool returned;
     size_t code_calls;
+    size_t post_restore_code_calls;
     size_t outer_blocks;
     uint64_t outer_address;
     uint32_t outer_size;
@@ -393,6 +394,9 @@ static void test_arm64_nested_count_code_cb(uc_engine *uc, uint64_t address,
 {
     nested_block_state *state = data;
     state->code_calls++;
+    if (state->returned) {
+        state->post_restore_code_calls++;
+    }
 }
 
 static void test_arm64_nested_count_block_cb(uc_engine *uc, uint64_t addr,
@@ -464,6 +468,7 @@ static void test_arm64_nested_count_bounds_translation_block(void)
     TEST_CHECK(state.inner_size == 8);
     TEST_CHECK(state.nested_pc == code_start + 8);
     TEST_CHECK(state.code_calls == 1);
+    TEST_CHECK(state.post_restore_code_calls == 1);
     TEST_CHECK(state.returned);
     bool suspended;
     OK(uc_hook_is_suspended(uc, state.code_hook, &suspended));
@@ -533,6 +538,129 @@ static void test_arm64_same_count_respects_nested_until(void)
     OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
     TEST_CHECK(pc == code_start + 16);
     OK(uc_hook_del(uc, block_hook));
+    OK(uc_close(uc));
+}
+
+static void test_arm64_count_block(uc_engine *engine, uint64_t address,
+                                   uint32_t size, void *user_data)
+{
+    (*(size_t *)user_data)++;
+}
+
+static void test_arm64_finite_count_stops_before_extra_block_callback(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    size_t calls = 0;
+    const char code[] = "\x00\x00\x00\x14"; // b .
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code,
+                    sizeof(code) - 1, UC_CPU_ARM64_A72);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, test_arm64_count_block, &calls, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + 16, 0, 3));
+    TEST_CHECK(calls == 3);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_close(uc));
+}
+
+typedef struct {
+    bool entered;
+    uc_err child_error;
+} nested_timeout_state;
+
+static void test_arm64_nested_timeout_block_cb(uc_engine *uc, uint64_t address,
+                                               uint32_t size, void *data)
+{
+    nested_timeout_state *state = data;
+    if (state->entered) {
+        return;
+    }
+    state->entered = true;
+    state->child_error = uc_emu_start(uc, code_start, 0, 0, 1000000);
+}
+
+static void test_arm64_outer_timeout_survives_nested_run(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    nested_timeout_state state = {0};
+    size_t timed_out = 0;
+    const char code[] = "\x00\x00\x00\x14"; // b .
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code,
+                    sizeof(code) - 1, UC_CPU_ARM64_A72);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK,
+                   test_arm64_nested_timeout_block_cb, &state, 1, 0));
+    OK(uc_emu_start(uc, code_start, 0, 10000, 0));
+    OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+    TEST_CHECK(state.entered);
+    TEST_CHECK(state.child_error == UC_ERR_OK);
+    TEST_CHECK(timed_out);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_close(uc));
+}
+
+static void test_arm64_emu_start_rejects_null_engine(void)
+{
+    uc_assert_err(UC_ERR_HANDLE, uc_emu_start(NULL, 0, 0, 0, 0));
+}
+
+typedef struct {
+    bool armed;
+    bool changed;
+    size_t blocks;
+    uint64_t addresses[4];
+} dynamic_exit_state;
+
+static void test_arm64_dynamic_exit_block_cb(uc_engine *uc, uint64_t address,
+                                             uint32_t size, void *data)
+{
+    dynamic_exit_state *state = data;
+    if (!state->armed) {
+        return;
+    }
+    if (state->blocks < 4) {
+        state->addresses[state->blocks] = address;
+    }
+    state->blocks++;
+    if (!state->changed) {
+        uint64_t exits[] = {code_start + 8};
+        state->changed = true;
+        TEST_CHECK(uc_ctl_exits_enable(uc) == UC_ERR_OK);
+        TEST_CHECK(uc_ctl_set_exits(uc, exits, 1) == UC_ERR_OK);
+    }
+}
+
+static void test_arm64_dynamic_exit_invalidates_cached_target(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    dynamic_exit_state state = {0};
+    uint64_t exits[] = {code_start + 16};
+    uint64_t pc;
+    const char code[] =
+        "\x1f\x20\x03\xd5"
+        "\x01\x00\x00\x14"
+        "\x1f\x20\x03\xd5"
+        "\x01\x00\x00\x14"
+        "\x1f\x20\x03\xd5";
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code,
+                    sizeof(code) - 1, UC_CPU_ARM64_A72);
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK,
+                   test_arm64_dynamic_exit_block_cb, &state, 1, 0));
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    state.armed = true;
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    TEST_CHECK(state.changed);
+    TEST_CHECK(state.blocks == 2);
+    TEST_CHECK(state.addresses[0] == code_start);
+    TEST_CHECK(state.addresses[1] == code_start);
+    TEST_CHECK(pc == code_start + 8);
+    OK(uc_hook_del(uc, hook));
     OK(uc_close(uc));
 }
 
@@ -916,6 +1044,14 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
               test_arm64_nested_count_bounds_translation_block},
              {"test_arm64_same_count_respects_nested_until",
               test_arm64_same_count_respects_nested_until},
+             {"test_arm64_finite_count_stops_before_extra_block_callback",
+              test_arm64_finite_count_stops_before_extra_block_callback},
+             {"test_arm64_outer_timeout_survives_nested_run",
+              test_arm64_outer_timeout_survives_nested_run},
+             {"test_arm64_emu_start_rejects_null_engine",
+              test_arm64_emu_start_rejects_null_engine},
+             {"test_arm64_dynamic_exit_invalidates_cached_target",
+              test_arm64_dynamic_exit_invalidates_cached_target},
              {"test_arm64_block_invalid_mem_read_write_sync",
               test_arm64_block_invalid_mem_read_write_sync},
              {"test_arm64_mmu", test_arm64_mmu},

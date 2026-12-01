@@ -527,6 +527,17 @@ static inline bool uc_emu_count_exhausted(const uc_engine *uc)
            uc->emu_counter[level] >= uc->emu_count[level];
 }
 
+static inline uint32_t uc_emu_count_cflags(const uc_engine *uc)
+{
+    int level = uc->nested_level - 1;
+    if (level < 0 || uc->emu_count[level] == 0 ||
+        uc->emu_counter[level] >= uc->emu_count[level]) {
+        return 0;
+    }
+    size_t remaining = uc->emu_count[level] - uc->emu_counter[level];
+    return (uint32_t)(remaining > 0x7fff ? 0x7fff : remaining);
+}
+
 static inline uint64_t uc_current_exit(const uc_engine *uc)
 {
     if (uc->use_exits || uc->nested_level <= 0) {

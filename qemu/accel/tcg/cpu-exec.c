@@ -603,8 +603,6 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
 #endif /* buggy compiler */
 
         assert_no_pages_locked();
-        // A fault unwound any code-hook dispatch at this level.
-        uc->code_dispatch_active = false;
     }
 
     /* if an exception is pending, we execute it here */

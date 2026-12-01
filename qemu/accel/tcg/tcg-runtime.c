@@ -170,10 +170,24 @@ void HELPER(exit_atomic)(CPUArchState *env)
     cpu_loop_exit_atomic(env_cpu(env), GETPC());
 }
 
-void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+void HELPER(check_exit_request)(void *p, uint32_t flags) {
     uc_engine *uc = p;
+    bool after_access = flags & UC_EXIT_CHECK_AFTER_ACCESS;
+    uint32_t in_delay_slot = flags & ~UC_EXIT_CHECK_AFTER_ACCESS;
+    // Each boundary check closes the count charge of the instruction before
+    // it.
+    bool charged = uc->emu_charge_unchecked;
 
+    if (!after_access) {
+        uc->emu_charge_unchecked = false;
+    }
     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
+        // An exit change made during an access lets its instruction finish
+        // and takes effect at the next instruction boundary.
+        if (after_access && uc_exit_only_for_exit_change(uc)) {
+            return;
+        }
+
         // There are stil something we have to before exiting to be compatible with previous behaviors
 
         // from cpu_tb_exec
@@ -185,9 +199,22 @@ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
 
         if (uc->skip_sync_pc_on_exit) {
             uc->skip_sync_pc_on_exit = false;
-            cpu_loop_exit(uc->cpu);
         } else {
-            cpu_loop_exit_restore(uc->cpu, GETPC());
+            cpu_restore_state(uc->cpu, GETPC(), true);
         }
+        if (uc->exit_change_pending) {
+            uc->exit_change_pending = false;
+            if (charged) {
+                target_ulong pc, cs_base;
+                uint32_t flags;
+
+                // Exiting restarts the instruction just charged; its retry
+                // is charged again.
+                cpu_get_tb_cpu_state((CPUArchState *)uc->cpu->env_ptr, &pc,
+                                     &cs_base, &flags);
+                uc_emu_count_refund_restart(uc, pc);
+            }
+        }
+        cpu_loop_exit(uc->cpu);
     }
 }

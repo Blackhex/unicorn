@@ -1110,6 +1110,10 @@ static void tb_htable_init(struct uc_struct *uc)
 }
 
 
+// The count bound in TB identity must match the translator's instruction cap.
+typedef char uc_emu_count_tb_max_matches_tcg[
+    UC_EMU_COUNT_TB_MAX == TCG_MAX_INSNS ? 1 : -1];
+
 static void uc_tb_flush(struct uc_struct *uc) {
     tb_exec_unlock(uc);
     tb_flush(uc->cpu);

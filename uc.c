@@ -1385,7 +1385,7 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
         return;
     }
     uc->emu_counter[level]++;
-    uc->code_dispatch_charged = true;
+    uc->emu_charge_unchecked = true;
     uc->emu_charge_open[level] = true;
     uc->emu_charge_address[level] = address;
     // printf(":: emu counter = %u, at %lx\n", uc->emu_counter[level], address);
@@ -1433,8 +1433,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 
     bool nested = uc->nested_level != 0;
     bool parent_stop_request = uc->stop_request;
-    bool parent_dispatch_active = uc->code_dispatch_active;
-    bool parent_dispatch_charged = uc->code_dispatch_charged;
+    bool parent_exit_change_pending = uc->exit_change_pending;
+    bool parent_charge_unchecked = uc->emu_charge_unchecked;
     int32_t parent_exit_request =
         uc->cpu == NULL ? 0 : uc->cpu->exit_request;
     int32_t parent_tcg_exit_req =
@@ -1607,21 +1607,26 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         uc->exits[uc->nested_level - 1] = until;
     }
 
-    uc->code_dispatch_active = false;
-    uc->code_dispatch_charged = false;
+    uc->exit_change_pending = false;
+    uc->emu_charge_unchecked = false;
     uc->timed_out_level[emulation_level] = false;
     uc->level_done[emulation_level] = false;
-    if (timeout) {
-        // microseconds -> nanoseconds
-        enable_emu_timer(uc, emulation_level, timeout * 1000);
-    }
 
-    uc->vm_start(uc);
+    // An ancestor that already timed out must not be outlived by a child:
+    // skip the run and let the restoration below reassert the stop.
+    bool run = !nested || !uc_ancestor_timed_out(uc, emulation_level);
+    if (run) {
+        if (timeout) {
+            // microseconds -> nanoseconds
+            enable_emu_timer(uc, emulation_level, timeout * 1000);
+        }
+        uc->vm_start(uc);
+    }
 
     // This invocation owns its timer: retire it before touching the caller.
     uc->level_done[emulation_level] = true;
     uc_timer_barrier();
-    if (timeout) {
+    if (run && timeout) {
         qemu_thread_join(&uc->timers[emulation_level]);
     }
     uc->timed_out = uc->timed_out_level[emulation_level];
@@ -1640,8 +1645,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
             }
         }
         uc->cpu->cflags_next_tb = parent_cflags;
-        uc->code_dispatch_active = parent_dispatch_active;
-        uc->code_dispatch_charged = parent_dispatch_charged;
+        uc->exit_change_pending = parent_exit_change_pending;
+        uc->emu_charge_unchecked = parent_charge_unchecked;
     }
 
     uc->nested_level--;
@@ -2725,12 +2730,6 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
         revert_uc_emu_stop(uc);
     }
 
-    bool code_dispatch = index == UC_HOOK_CODE_IDX;
-    if (code_dispatch) {
-        uc->code_dispatch_active = true;
-        uc->code_dispatch_charged = false;
-    }
-
     for (cur = uc->hook[index].head;
          cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
         if (hook->to_delete) {
@@ -2767,8 +2766,9 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
         }
     }
 
-    if (code_dispatch) {
-        uc->code_dispatch_active = false;
+    // No exit check follows a no-stop dispatch, so its instruction retires.
+    if (not_allow_stop && index == UC_HOOK_CODE_IDX) {
+        uc->emu_charge_unchecked = false;
     }
 }
 
@@ -3252,21 +3252,15 @@ static void uc_invalidate_current_exits(uc_engine *uc)
     }
 }
 
-// Retranslate the active TB after an exit change. A code hook that changes
-// exits restarts its instruction, so the count charge for it is refunded.
+// Apply an exit change at the next instruction boundary: request a plain CPU
+// exit (no stop and no quit, so PC sync stays intact) and let the dispatcher
+// retranslate under the new exits_version. The exit check that performs the
+// exit refunds the count charge of the instruction it restarts.
 static void uc_exits_changed(uc_engine *uc)
 {
     uc->exits_version++;
     if (uc->nested_level > 0 && !uc->emulation_done) {
-        if (uc->code_dispatch_active && uc->code_dispatch_charged) {
-            int level = uc->nested_level - 1;
-            if (uc->emu_counter[level] > 0) {
-                uc->emu_counter[level]--;
-            }
-            uc->emu_charge_open[level] = false;
-            uc->code_dispatch_charged = false;
-        }
-        uc->quit_request = true;
+        uc->exit_change_pending = true;
         break_translation_loop(uc);
     }
 }

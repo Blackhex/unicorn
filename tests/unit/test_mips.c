@@ -222,6 +222,63 @@ static void test_mips_simple_coredump_2137(void)
     OK(uc_close(uc));
 }
 
+typedef struct {
+    size_t calls;
+    bool changed;
+} mips_exit_change_state;
+
+static void test_mips_delay_slot_exit_change_hook(uc_engine *uc,
+                                                  uint64_t address,
+                                                  uint32_t size, void *data)
+{
+    mips_exit_change_state *state = data;
+    uint64_t exits[] = {code_start + 0x2000};
+
+    state->calls++;
+    if (address == code_start + 8 && !state->changed) {
+        state->changed = true;
+        TEST_CHECK(uc_ctl_set_exits(uc, exits, 1) == UC_ERR_OK);
+    }
+}
+
+static void test_mips_delay_slot_exit_change_keeps_count(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    mips_exit_change_state state = {0};
+    uint64_t exits[] = {code_start + 0x1000};
+    uint32_t r_v0 = 0;
+    uint32_t r_pc = 0;
+    // addiu v0, v0, 1; beq zero, zero, +2; [delay] addiu v0, v0, 1;
+    // addiu v0, v0, 0x100 (skipped); addiu v0, v0, 1 (x3)
+    const char code[] = "\x01\x00\x42\x24"
+                        "\x02\x00\x00\x10"
+                        "\x01\x00\x42\x24"
+                        "\x00\x01\x42\x24"
+                        "\x01\x00\x42\x24"
+                        "\x01\x00\x42\x24"
+                        "\x01\x00\x42\x24";
+
+    uc_common_setup(&uc, UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN,
+                    code, sizeof(code) - 1);
+    OK(uc_reg_write(uc, UC_MIPS_REG_V0, &r_v0));
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE,
+                   test_mips_delay_slot_exit_change_hook, &state, 1, 0));
+    // Bounded by count; the timeout only guards against a runaway.
+    OK(uc_emu_start(uc, code_start, 0, 10000000, 4));
+    OK(uc_reg_read(uc, UC_MIPS_REG_V0, &r_v0));
+    OK(uc_reg_read(uc, UC_MIPS_REG_PC, &r_pc));
+    TEST_CHECK(state.changed);
+    TEST_CHECK(r_v0 == 3);
+    TEST_MSG("v0 %u pc 0x%x calls %zu", r_v0, r_pc, state.calls);
+    TEST_CHECK(r_pc == code_start + 0x14);
+    TEST_CHECK(state.calls == 4);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_mips_stop_at_branch", test_mips_stop_at_branch},
     {"test_mips_stop_at_delay_slot", test_mips_stop_at_delay_slot},
@@ -234,4 +291,6 @@ TEST_LIST = {
      test_mips_stop_delay_slot_from_qiling},
      {"test_mips_simple_coredump_2134", test_mips_simple_coredump_2134},
      {"test_mips_simple_coredump_2137", test_mips_simple_coredump_2137},
+    {"test_mips_delay_slot_exit_change_keeps_count",
+     test_mips_delay_slot_exit_change_keeps_count},
     {NULL, NULL}};

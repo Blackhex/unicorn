@@ -1032,7 +1032,77 @@ static void test_arm_svc_hvc_syndrome(void)
     OK(uc_close(uc));
 }
 
+typedef struct {
+    size_t calls;
+    bool change;
+    bool changed;
+} thumb_it_exit_state;
+
+static void test_arm_thumb_it_exit_hook(uc_engine *uc, uint64_t address,
+                                        uint32_t size, void *data)
+{
+    thumb_it_exit_state *state = data;
+    uint64_t exits[] = {code_start + 0x2000};
+
+    state->calls++;
+    if (state->change && !state->changed && address == code_start + 6) {
+        state->changed = true;
+        TEST_CHECK(uc_ctl_set_exits(uc, exits, 1) == UC_ERR_OK);
+    }
+}
+
+static void test_arm_thumb_it_exit_run(bool change, uint32_t *r0,
+                                       uint32_t *pc, size_t *calls)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    thumb_it_exit_state state = {0};
+    uint64_t exits[] = {code_start + 0x1000};
+    // movs r0, #0; cmp r0, #0; itt eq; addeq r0, #1; addeq r0, #2;
+    // adds r0, #4; adds r0, #8; adds r0, #16; b .
+    const char code[] = "\x00\x20\x00\x28\x04\xbf\x01\x30\x02\x30"
+                        "\x04\x30\x08\x30\x10\x30\xfe\xe7";
+
+    state.change = change;
+    uc_common_setup(&uc, UC_ARCH_ARM, UC_MODE_THUMB, code, sizeof(code) - 1,
+                    UC_CPU_ARM_CORTEX_A15);
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_arm_thumb_it_exit_hook,
+                   &state, 1, 0));
+    // Bounded by count; the timeout only guards against a runaway. Count 5
+    // ends the bounded TB exactly at the end of the IT block.
+    OK(uc_emu_start(uc, code_start | 1, 0, 10000000, 5));
+    OK(uc_reg_read(uc, UC_ARM_REG_R0, r0));
+    OK(uc_reg_read(uc, UC_ARM_REG_PC, pc));
+    TEST_CHECK(state.changed == change);
+    *calls = state.calls;
+    OK(uc_hook_del(uc, hook));
+    OK(uc_close(uc));
+}
+
+static void test_arm_thumb_it_exit_change_keeps_count(void)
+{
+    uint32_t control_r0, control_pc, r0, pc;
+    size_t control_calls, calls;
+
+    test_arm_thumb_it_exit_run(false, &control_r0, &control_pc,
+                               &control_calls);
+    test_arm_thumb_it_exit_run(true, &r0, &pc, &calls);
+    TEST_CHECK(control_r0 == 3);
+    TEST_MSG("control r0 %u pc 0x%x calls %zu", control_r0, control_pc,
+             control_calls);
+    TEST_CHECK(control_pc == code_start + 0xa);
+    TEST_CHECK(control_calls == 5);
+    TEST_CHECK(r0 == control_r0);
+    TEST_MSG("r0 %u pc 0x%x calls %zu", r0, pc, calls);
+    TEST_CHECK(pc == control_pc);
+    TEST_CHECK(calls == control_calls);
+}
+
 TEST_LIST = {{"test_arm_nop", test_arm_nop},
+             {"test_arm_thumb_it_exit_change_keeps_count",
+              test_arm_thumb_it_exit_change_keeps_count},
              {"test_arm_thumb_sub", test_arm_thumb_sub},
              {"test_armeb_sub", test_armeb_sub},
              {"test_armeb_be8_sub", test_armeb_be8_sub},

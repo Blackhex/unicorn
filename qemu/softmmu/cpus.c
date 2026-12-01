@@ -95,6 +95,8 @@ static int tcg_cpu_exec(struct uc_struct *uc)
             uc->quit_request = false;
             uc->size_recur_mem = 0;
             r = cpu_exec(uc, cpu);
+            // Any exit served a pending exit change at an instruction boundary.
+            uc->exit_change_pending = false;
 
             // quit current TB but continue emulating?
             if (uc->quit_request && !uc->stop_request) {
@@ -209,6 +211,11 @@ void resume_all_vcpus(struct uc_struct* uc)
     cpu->halted = 0;
     cpu->exit_request = 0;
     cpu->exception_index = -1;
+    // Unicorn: a stop requested after uc_emu_start() reset its stop state
+    // (e.g. by an ancestor's timeout timer) must not be cleared here.
+    if (uc->stop_request) {
+        cpu_exit(cpu);
+    }
     cpu_resume(cpu);
     /* static void qemu_tcg_cpu_loop(struct uc_struct *uc) */
     cpu->created = true;

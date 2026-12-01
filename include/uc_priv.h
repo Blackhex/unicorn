@@ -413,10 +413,11 @@ struct uc_struct {
         int level;
     } timer_args[UC_MAX_NESTED_LEVEL];
 
-    // Code-hook dispatch state used to refund a count charge when the
-    // dispatched instruction is restarted before it executes.
-    bool code_dispatch_active;
-    bool code_dispatch_charged;
+    // Exit-change and count-charge state: an exit change requests a boundary
+    // exit, and the charge of an instruction restarted by that exit is
+    // refunded.
+    bool exit_change_pending;
+    bool emu_charge_unchecked; // charged instruction awaiting its exit check
     // Last instruction charged by the count hook, per nested level.
     bool emu_charge_open[UC_MAX_NESTED_LEVEL];
     uint64_t emu_charge_address[UC_MAX_NESTED_LEVEL];
@@ -549,6 +550,21 @@ static inline bool uc_emu_count_exhausted(const uc_engine *uc)
            uc->emu_counter[level] >= uc->emu_count[level];
 }
 
+// tb_gen_code never translates more than TCG_MAX_INSNS instructions, so all
+// larger remaining counts share one translation identity.
+#define UC_EMU_COUNT_TB_MAX 512
+
+// Marks the check_exit_request emitted after a guest memory access, which runs
+// in the middle of an instruction. MIPS delay-slot flags stay below this bit.
+#define UC_EXIT_CHECK_AFTER_ACCESS 0x40000000u
+
+// Whether a pending exit change is the only reason the CPU is asked to exit.
+static inline bool uc_exit_only_for_exit_change(const uc_engine *uc)
+{
+    return uc->exit_change_pending && !uc->stop_request &&
+           !uc->quit_request && uc->invalid_error == UC_ERR_OK;
+}
+
 static inline uint32_t uc_emu_count_cflags(const uc_engine *uc)
 {
     int level = uc->nested_level - 1;
@@ -557,7 +573,8 @@ static inline uint32_t uc_emu_count_cflags(const uc_engine *uc)
         return 0;
     }
     size_t remaining = uc->emu_count[level] - uc->emu_counter[level];
-    return (uint32_t)(remaining > 0x7fff ? 0x7fff : remaining);
+    return (uint32_t)(remaining > UC_EMU_COUNT_TB_MAX ? UC_EMU_COUNT_TB_MAX
+                                                      : remaining);
 }
 
 static inline uint64_t uc_current_exit(const uc_engine *uc)

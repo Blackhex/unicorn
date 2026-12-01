@@ -292,6 +292,14 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
     if (tb->page_addr[1] != -1) {
         last_tb = NULL;
     }
+    /*
+     * Unicorn: a bounded run must look up every TB with its remaining count,
+     * so neither link from a bounded run nor from a TB carrying a count bound.
+     */
+    if (last_tb && (uc_emu_count_active(uc) ||
+                    (tb_cflags(last_tb) & CF_COUNT_MASK))) {
+        last_tb = NULL;
+    }
     /* See if we can patch the calling TB. */
     if (last_tb) {
         tb_exec_unlock(cpu->uc);
@@ -595,6 +603,8 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
 #endif /* buggy compiler */
 
         assert_no_pages_locked();
+        // A fault unwound any code-hook dispatch at this level.
+        uc->code_dispatch_active = false;
     }
 
     /* if an exception is pending, we execute it here */

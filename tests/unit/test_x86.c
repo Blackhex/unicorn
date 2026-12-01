@@ -1,4 +1,5 @@
 #include "unicorn_test.h"
+#include <inttypes.h>
 
 const uint64_t code_start = 0x1000;
 const uint64_t code_len = 0x4000;
@@ -656,6 +657,46 @@ static void test_x86_smc_add(void)
     r_rsp = stack_base + 0x1800;
     OK(uc_reg_write(uc, UC_X86_REG_RSP, &r_rsp));
     OK(uc_emu_start(uc, code_start, -1, 0, 0));
+
+    OK(uc_close(uc));
+}
+
+static void test_x86_smc_finite_count(void)
+{
+    uc_engine *uc;
+    uint64_t stack_base = 0x20000;
+    uint64_t r_rsp;
+    uint64_t r_rax = 0;
+    uint64_t r_rip;
+    size_t timed_out = 0;
+    uint8_t patched[2];
+    /*
+     * 0x1000 mov qword ptr [rip+0x10], rax
+     * 0x1007 mov word ptr [rip], 0x0548
+     * 0x1010 [orig] mov eax, dword ptr [rax + 0x12345678]
+     *        [after SMC] add rax, 0x12345678
+     * 0x1016 hlt
+     */
+    char code[] = "\x48\x89\x05\x10\x00\x00\x00\x66\xc7\x05\x00\x00\x00\x00\x48"
+                  "\x05\x8b\x80\x78\x56\x34\x12\xf4";
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, code, sizeof(code) - 1);
+
+    OK(uc_mem_map(uc, stack_base, 0x2000, UC_PROT_ALL));
+    r_rsp = stack_base + 0x1800;
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &r_rsp));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &r_rax));
+    // The store at 0x1007 rewrites the next instruction inside the same TB.
+    OK(uc_emu_start(uc, code_start, -1, 10000000, 3));
+    OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &r_rax));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &r_rip));
+    OK(uc_mem_read(uc, code_start + 0x10, patched, sizeof(patched)));
+
+    TEST_CHECK(timed_out == 0);
+    TEST_CHECK(patched[0] == 0x48 && patched[1] == 0x05);
+    TEST_CHECK(r_rax == 0x12345678);
+    TEST_MSG("rax 0x%" PRIx64 " rip 0x%" PRIx64, r_rax, r_rip);
+    TEST_CHECK(r_rip == code_start + 0x16);
 
     OK(uc_close(uc));
 }
@@ -2221,6 +2262,7 @@ TEST_LIST = {
     {"test_x86_missing_code", test_x86_missing_code},
     {"test_x86_smc_xor", test_x86_smc_xor},
     {"test_x86_smc_add", test_x86_smc_add},
+    {"test_x86_smc_finite_count", test_x86_smc_finite_count},
     {"test_x86_smc_mem_hook", test_x86_smc_mem_hook},
     {"test_x86_mmio_uc_mem_rw", test_x86_mmio_uc_mem_rw},
     {"test_x86_sysenter", test_x86_sysenter},

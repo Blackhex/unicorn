@@ -47,7 +47,23 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
     };
 
     const int hook_type = type & UC_HOOK_IDX_MASK;
-    if (puc->hooks_count[hook_type] == 1 && !(type & UC_HOOK_FLAG_NO_STOP)) {
+    // Inline only a hook registered for exactly this hook type; combined
+    // registrations need the generic helper's per-index checks.
+    const int inline_type = hook_type == UC_HOOK_BLOCK_IDX ? UC_HOOK_BLOCK
+                            : hook_type == UC_HOOK_CODE_IDX ? UC_HOOK_CODE
+                                                            : 0;
+    bool use_inline = puc->hooks_count[hook_type] == 1 &&
+                      !(type & UC_HOOK_FLAG_NO_STOP) && inline_type != 0;
+
+    for (cur = use_inline ? puc->hook[hook_type].head : NULL; cur;
+         cur = cur->next) {
+        hk = cur->data;
+        if (!hk->to_delete && hk->type != inline_type) {
+            use_inline = false;
+        }
+    }
+
+    if (use_inline) {
         cur = puc->hook[hook_type].head;
         
         while (cur) {

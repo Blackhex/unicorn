@@ -31034,6 +31034,14 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         return;
     }
     /*
+     * Unicorn: executes a branch and its delay slot as one instruction, so a
+     * count-bounded TB must not end between them.
+     */
+    if ((ctx->hflags & MIPS_HFLAG_BMASK) &&
+        ctx->base.num_insns >= ctx->base.max_insns) {
+        ctx->base.max_insns = ctx->base.num_insns + 1;
+    }
+    /*
      * Execute a branch and its delay slot as a single instruction.
      * This is what GDB expects and is consistent with what the
      * hardware does (e.g. if a delay slot instruction faults, the

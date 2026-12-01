@@ -400,10 +400,26 @@ struct uc_struct {
     bool quit_request;   // request to quit the current TB, but continue to
                          // emulate - for uc_mem_protect()
     bool emulation_done; // emulation is done by uc_emu_start()
-    bool timed_out;      // emulation timed out, that can retrieve via
-                         // uc_query(UC_QUERY_TIMEOUT)
-    QemuThread timer;    // timer for emulation timeout
-    uint64_t timeout;    // timeout for uc_emu_start()
+    bool timed_out;      // the most recently returned uc_emu_start() timed
+                         // out, that can retrieve via uc_query(UC_QUERY_TIMEOUT)
+    uint64_t timeout;    // most recently armed timeout of uc_emu_start()
+    // Per-invocation timeout state, indexed by nested level.
+    QemuThread timers[UC_MAX_NESTED_LEVEL];
+    uint64_t timeouts[UC_MAX_NESTED_LEVEL];
+    volatile bool timed_out_level[UC_MAX_NESTED_LEVEL];
+    volatile bool level_done[UC_MAX_NESTED_LEVEL];
+    struct uc_timer_arg {
+        struct uc_struct *uc;
+        int level;
+    } timer_args[UC_MAX_NESTED_LEVEL];
+
+    // Code-hook dispatch state used to refund a count charge when the
+    // dispatched instruction is restarted before it executes.
+    bool code_dispatch_active;
+    bool code_dispatch_charged;
+    // Last instruction charged by the count hook, per nested level.
+    bool emu_charge_open[UC_MAX_NESTED_LEVEL];
+    uint64_t emu_charge_address[UC_MAX_NESTED_LEVEL];
 
     uint64_t invalid_addr; // invalid address to be accessed
     int invalid_error;     // invalid memory code: 1 = READ, 2 = WRITE, 3 = CODE
@@ -520,6 +536,12 @@ static inline void uc_add_exit(uc_engine *uc, uint64_t addr)
     g_tree_insert(uc->ctl_exits, (gpointer)new_exit, (gpointer)1);
 }
 
+static inline bool uc_emu_count_active(const uc_engine *uc)
+{
+    int level = uc->nested_level - 1;
+    return level >= 0 && uc->emu_count[level] != 0;
+}
+
 static inline bool uc_emu_count_exhausted(const uc_engine *uc)
 {
     int level = uc->nested_level - 1;
@@ -544,6 +566,22 @@ static inline uint64_t uc_current_exit(const uc_engine *uc)
         return 0;
     }
     return uc->exits[uc->nested_level - 1];
+}
+
+// Refund the count charge of the instruction at @address when it is restarted
+// before retiring (e.g. precise self-modifying code); its retry charges again.
+static inline void uc_emu_count_refund_restart(uc_engine *uc,
+                                               uint64_t address)
+{
+    int level = uc->nested_level - 1;
+    if (level < 0 || uc->emu_count[level] == 0 ||
+        !uc->emu_charge_open[level] ||
+        uc->emu_charge_address[level] != address ||
+        uc->emu_counter[level] == 0) {
+        return;
+    }
+    uc->emu_counter[level]--;
+    uc->emu_charge_open[level] = false;
 }
 
 // This function has to exist since we would like to accept uint32_t or

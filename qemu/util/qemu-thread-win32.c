@@ -43,6 +43,18 @@ struct QemuThreadData {
     struct uc_struct *uc;
 };
 
+static void win32_thread_finish(QemuThreadData *data, void *ret)
+{
+    if (data) {
+        assert(data->mode != QEMU_THREAD_DETACHED);
+        data->ret = ret;
+        EnterCriticalSection(&data->cs);
+        data->exited = true;
+        LeaveCriticalSection(&data->cs);
+    }
+    _endthreadex(0);
+}
+
 static unsigned __stdcall win32_start_routine(void *arg)
 {
     QemuThreadData *data = (QemuThreadData *) arg;
@@ -50,11 +62,15 @@ static unsigned __stdcall win32_start_routine(void *arg)
     void *thread_arg = data->arg;
 
     if (data->mode == QEMU_THREAD_DETACHED) {
-        data->uc->qemu_thread_data = NULL;
+        if (data->uc->qemu_thread_data == data) {
+            data->uc->qemu_thread_data = NULL;
+        }
         g_free(data);
         data = NULL;
     }
-    qemu_thread_exit(data->uc, start_routine(thread_arg));
+    // Several joinable threads (one timer per nested uc_emu_start) may run at
+    // once, so finish through this thread's own data, not the engine slot.
+    win32_thread_finish(data, start_routine(thread_arg));
     abort();
 }
 
@@ -97,7 +113,9 @@ void *qemu_thread_join(QemuThread *thread)
     ret = data->ret;
     assert(data->mode != QEMU_THREAD_DETACHED);
     DeleteCriticalSection(&data->cs);
-    data->uc->qemu_thread_data = NULL;
+    if (data->uc->qemu_thread_data == data) {
+        data->uc->qemu_thread_data = NULL;
+    }
     g_free(data);
     data = NULL;
     return ret;

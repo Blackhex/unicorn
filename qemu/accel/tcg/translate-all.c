@@ -1119,6 +1119,15 @@ static void uc_tb_flush(struct uc_struct *uc) {
 static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len) 
 {
     tb_page_addr_t start, end;
+    CPUState *cpu = uc->cpu;
+    // A faulting translation must not leak its error or stop into the run.
+    const int saved_invalid_error = uc->invalid_error;
+    const uint64_t saved_invalid_addr = uc->invalid_addr;
+    const bool saved_stop_request = uc->stop_request;
+    const int32_t saved_exit_request = cpu->exit_request;
+    const int32_t saved_tcg_exit_req = cpu->tcg_exit_req;
+    const uint16_t saved_icount_high = cpu->icount_decr_ptr->u16.high;
+    const int saved_exception_index = cpu->exception_index;
 
     if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
         return;
@@ -1128,6 +1137,13 @@ static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t l
     if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
         // We a get cpu fault in get_page_addr_code, ignore it.
         uc->nested_level--;
+        uc->invalid_error = saved_invalid_error;
+        uc->invalid_addr = saved_invalid_addr;
+        uc->stop_request = saved_stop_request;
+        cpu->exit_request = saved_exit_request;
+        cpu->tcg_exit_req = saved_tcg_exit_req;
+        cpu->icount_decr_ptr->u16.high = saved_icount_high;
+        cpu->exception_index = saved_exception_index;
         return;
     }
 
@@ -1164,11 +1180,12 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
     uint32_t cflags = cpu->cflags_next_tb;
 
     if (cflags == -1) {
+        uint32_t count_cflags = uc_emu_count_cflags(uc);
+
         cflags = curr_cflags();
-    }
-    uint32_t count_cflags = uc_emu_count_cflags(uc);
-    if (count_cflags) {
-        cflags = (cflags & ~CF_COUNT_MASK) | count_cflags;
+        if (count_cflags) {
+            cflags = (cflags & ~CF_COUNT_MASK) | count_cflags;
+        }
     }
 
     cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
@@ -1957,6 +1974,8 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
 #ifdef TARGET_HAS_PRECISE_SMC
     if (current_tb_modified) {
         page_collection_unlock(pages);
+        // Unicorn: the restarted instruction is counted again by its retry.
+        uc_emu_count_refund_restart(uc, current_pc);
         /* Force execution of one insn next time.  */
         cpu->cflags_next_tb = 1 | curr_cflags();
         mmap_unlock();

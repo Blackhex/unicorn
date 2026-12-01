@@ -1312,22 +1312,35 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
 }
 
 #define TIMEOUT_STEP 2 // microseconds
+
+static inline void uc_timer_barrier(void)
+{
+#if defined(_WIN32)
+    MemoryBarrier();
+#else
+    __sync_synchronize();
+#endif
+}
+
 static void *_timeout_fn(void *arg)
 {
-    struct uc_struct *uc = arg;
+    struct uc_timer_arg *timer = arg;
+    struct uc_struct *uc = timer->uc;
+    int level = timer->level;
     int64_t current_time = get_clock();
 
     do {
         usleep(TIMEOUT_STEP);
-        // perhaps emulation is even done before timeout?
-        if (uc->emulation_done) {
+        // perhaps this invocation is even done before timeout?
+        if (uc->level_done[level]) {
             break;
         }
-    } while ((uint64_t)(get_clock() - current_time) < uc->timeout);
+    } while ((uint64_t)(get_clock() - current_time) < uc->timeouts[level]);
 
-    // timeout before emulation is done?
-    if (!uc->emulation_done) {
-        uc->timed_out = true;
+    // timeout before this invocation is done?
+    if (!uc->level_done[level]) {
+        uc->timed_out_level[level] = true;
+        uc_timer_barrier();
         // force emulation to stop
         uc_emu_stop(uc);
     }
@@ -1335,11 +1348,33 @@ static void *_timeout_fn(void *arg)
     return NULL;
 }
 
-static void enable_emu_timer(uc_engine *uc, uint64_t timeout)
+static void enable_emu_timer(uc_engine *uc, int level, uint64_t timeout)
 {
     uc->timeout = timeout;
-    qemu_thread_create(uc, &uc->timer, "timeout", _timeout_fn, uc,
-                       QEMU_THREAD_JOINABLE);
+    uc->timeouts[level] = timeout;
+    uc->timer_args[level].uc = uc;
+    uc->timer_args[level].level = level;
+    qemu_thread_create(uc, &uc->timers[level], "timeout", _timeout_fn,
+                       &uc->timer_args[level], QEMU_THREAD_JOINABLE);
+}
+
+static bool uc_ancestor_timed_out(uc_engine *uc, int level)
+{
+    uc_timer_barrier();
+    for (int index = 0; index < level; index++) {
+        if (uc->timed_out_level[index]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void uc_reassert_stop(uc_engine *uc)
+{
+    uc->stop_request = true;
+    uc->cpu->exit_request = 1;
+    uc->cpu->tcg_exit_req = 1;
+    uc->cpu->icount_decr_ptr->u16.high = -1;
 }
 
 static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
@@ -1350,6 +1385,9 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
         return;
     }
     uc->emu_counter[level]++;
+    uc->code_dispatch_charged = true;
+    uc->emu_charge_open[level] = true;
+    uc->emu_charge_address[level] = address;
     // printf(":: emu counter = %u, at %lx\n", uc->emu_counter[level], address);
 
     if (uc->emu_count[level] != 0 &&
@@ -1395,11 +1433,14 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 
     bool nested = uc->nested_level != 0;
     bool parent_stop_request = uc->stop_request;
-    bool parent_timed_out = uc->timed_out;
+    bool parent_dispatch_active = uc->code_dispatch_active;
+    bool parent_dispatch_charged = uc->code_dispatch_charged;
     int32_t parent_exit_request =
         uc->cpu == NULL ? 0 : uc->cpu->exit_request;
     int32_t parent_tcg_exit_req =
         uc->cpu == NULL ? 0 : uc->cpu->tcg_exit_req;
+    uint16_t parent_icount_high =
+        uc->cpu == NULL ? 0 : uc->cpu->icount_decr_ptr->u16.high;
     uint32_t parent_cflags = uc->cpu == NULL
                                  ? (uint32_t)-1
                                  : uc->cpu->cflags_next_tb;
@@ -1430,6 +1471,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     // we return from uc_emu_start.
     if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
         // We can't support so many nested levels.
+        uc->cpu->cflags_next_tb = parent_cflags;
         engine_lifetime_release(uc);
         return UC_ERR_RESOURCE;
     }
@@ -1437,6 +1479,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     int emulation_level = uc->nested_level - 1;
     uc->emu_counter[emulation_level] = 0;
     uc->emu_count[emulation_level] = count;
+    uc->emu_charge_open[emulation_level] = false;
 
     uint32_t begin_pc32 = READ_DWORD(begin);
     switch (uc->arch) {
@@ -1551,6 +1594,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
             uc->nested_level--;
             if (uc->nested_level == 0) {
                 restore_jit_state(uc);
+            } else {
+                uc->cpu->cflags_next_tb = parent_cflags;
             }
             engine_lifetime_release(uc);
             return err;
@@ -1562,25 +1607,41 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         uc->exits[uc->nested_level - 1] = until;
     }
 
+    uc->code_dispatch_active = false;
+    uc->code_dispatch_charged = false;
+    uc->timed_out_level[emulation_level] = false;
+    uc->level_done[emulation_level] = false;
     if (timeout) {
-        enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
+        // microseconds -> nanoseconds
+        enable_emu_timer(uc, emulation_level, timeout * 1000);
     }
 
     uc->vm_start(uc);
 
+    // This invocation owns its timer: retire it before touching the caller.
+    uc->level_done[emulation_level] = true;
+    uc_timer_barrier();
+    if (timeout) {
+        qemu_thread_join(&uc->timers[emulation_level]);
+    }
+    uc->timed_out = uc->timed_out_level[emulation_level];
+
     if (nested) {
-        if (uc->timed_out) {
-            uc->stop_request = true;
-            uc->cpu->exit_request = 1;
-            uc->cpu->tcg_exit_req = 1;
-            uc->cpu->icount_decr_ptr->u16.high = -1;
+        if (uc_ancestor_timed_out(uc, emulation_level)) {
+            uc_reassert_stop(uc);
         } else {
-            uc->timed_out = parent_timed_out;
             uc->stop_request = parent_stop_request;
             uc->cpu->exit_request = parent_exit_request;
             uc->cpu->tcg_exit_req = parent_tcg_exit_req;
+            uc->cpu->icount_decr_ptr->u16.high = parent_icount_high;
+            // An ancestor timer may have fired while restoring.
+            if (uc_ancestor_timed_out(uc, emulation_level)) {
+                uc_reassert_stop(uc);
+            }
         }
         uc->cpu->cflags_next_tb = parent_cflags;
+        uc->code_dispatch_active = parent_dispatch_active;
+        uc->code_dispatch_charged = parent_dispatch_charged;
     }
 
     uc->nested_level--;
@@ -1595,11 +1656,6 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         clear_deleted_hooks(uc);
 
         restore_jit_state(uc);
-    }
-
-    if (timeout) {
-        // wait for the timer to finish
-        qemu_thread_join(&uc->timer);
     }
 
     // We may be in a nested uc_emu_start and thus clear invalid_error
@@ -2669,6 +2725,12 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
         revert_uc_emu_stop(uc);
     }
 
+    bool code_dispatch = index == UC_HOOK_CODE_IDX;
+    if (code_dispatch) {
+        uc->code_dispatch_active = true;
+        uc->code_dispatch_charged = false;
+    }
+
     for (cur = uc->hook[index].head;
          cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
         if (hook->to_delete) {
@@ -2684,7 +2746,7 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
                     uc, address, size, hook->user_data));
             }
 
-            return;
+            break;
         }
 
         if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
@@ -2703,6 +2765,10 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
         } else if (!not_allow_stop && uc->stop_request) {
             break;
         }
+    }
+
+    if (code_dispatch) {
+        uc->code_dispatch_active = false;
     }
 }
 
@@ -3186,6 +3252,25 @@ static void uc_invalidate_current_exits(uc_engine *uc)
     }
 }
 
+// Retranslate the active TB after an exit change. A code hook that changes
+// exits restarts its instruction, so the count charge for it is refunded.
+static void uc_exits_changed(uc_engine *uc)
+{
+    uc->exits_version++;
+    if (uc->nested_level > 0 && !uc->emulation_done) {
+        if (uc->code_dispatch_active && uc->code_dispatch_charged) {
+            int level = uc->nested_level - 1;
+            if (uc->emu_counter[level] > 0) {
+                uc->emu_counter[level]--;
+            }
+            uc->emu_charge_open[level] = false;
+            uc->code_dispatch_charged = false;
+        }
+        uc->quit_request = true;
+        break_translation_loop(uc);
+    }
+}
+
 UNICORN_EXPORT
 uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
 {
@@ -3274,13 +3359,9 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
     case UC_CTL_UC_USE_EXITS: {
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
-        uc_invalidate_current_exits(uc);
+            uc_invalidate_current_exits(uc);
             uc->use_exits = use_exits;
-        uc->exits_version++;
-        if (uc->nested_level > 0 && !uc->emulation_done) {
-            uc->quit_request = true;
-            break_translation_loop(uc);
-        }
+            uc_exits_changed(uc);
         } else {
             err = UC_ERR_ARG;
         }
@@ -3333,11 +3414,7 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
                 uc_add_exit(uc, exits[i]);
             }
             g_tree_foreach(uc->ctl_exits, uc_invalidate_exit_iter, uc);
-            uc->exits_version++;
-            if (uc->nested_level > 0 && !uc->emulation_done) {
-                uc->quit_request = true;
-                break_translation_loop(uc);
-            }
+            uc_exits_changed(uc);
         } else {
             err = UC_ERR_ARG;
         }

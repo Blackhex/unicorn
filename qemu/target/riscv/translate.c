@@ -853,6 +853,9 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         // Unicorn: We have to exit current execution here.
         dcbase->is_jmp = DISAS_UC_EXIT;
     } else {
+        // Unicorn: serve exit changes before this instruction's hooks run
+        check_exit_request_boundary(tcg_ctx);
+
         // Unicorn: trace this instruction on request
         if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, ctx->base.pc_next)) {
 
@@ -864,7 +867,7 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             insn_hook = true;
             gen_uc_tracecode(tcg_ctx, 4, UC_HOOK_CODE_IDX, uc, ctx->base.pc_next);
             // the callback might want to stop emulation immediately
-            check_exit_request(tcg_ctx);
+            check_exit_request_after_hook(tcg_ctx);
         }
 
         decode_opc(env, ctx, opcode16);

@@ -9238,6 +9238,8 @@ static void tricore_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         is_16bit = tricore_insn_is_16bit(insn_lo);
 
         insn_size = is_16bit ? 2 : 4;
+        // Unicorn: serve exit changes before this instruction's hooks run
+        check_exit_request_boundary(tcg_ctx);
         // Unicorn: trace this instruction on request
         if (HOOK_EXISTS_BOUNDED(ctx->uc, UC_HOOK_CODE, ctx->base.pc_next)) {
             // Sync PC in advance
@@ -9246,7 +9248,7 @@ static void tricore_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, ctx->uc,
                              ctx->base.pc_next);
             // the callback might want to stop emulation immediately
-            check_exit_request(tcg_ctx);
+            check_exit_request_after_hook(tcg_ctx);
         }
 
         if (is_16bit) {

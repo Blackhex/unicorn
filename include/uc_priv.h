@@ -413,11 +413,9 @@ struct uc_struct {
         int level;
     } timer_args[UC_MAX_NESTED_LEVEL];
 
-    // Exit-change and count-charge state: an exit change requests a boundary
-    // exit, and the charge of an instruction restarted by that exit is
-    // refunded.
+    // An exit change is served at the next instruction boundary, before any
+    // hook of that instruction runs.
     bool exit_change_pending;
-    bool emu_charge_unchecked; // charged instruction awaiting its exit check
     // Last instruction charged by the count hook, per nested level.
     bool emu_charge_open[UC_MAX_NESTED_LEVEL];
     uint64_t emu_charge_address[UC_MAX_NESTED_LEVEL];
@@ -557,6 +555,10 @@ static inline bool uc_emu_count_exhausted(const uc_engine *uc)
 // Marks the check_exit_request emitted after a guest memory access, which runs
 // in the middle of an instruction. MIPS delay-slot flags stay below this bit.
 #define UC_EXIT_CHECK_AFTER_ACCESS 0x40000000u
+// Marks the check_exit_request emitted after an instruction's code hooks.
+#define UC_EXIT_CHECK_AFTER_HOOK 0x20000000u
+#define UC_EXIT_CHECK_MID_INSN                                                 \
+    (UC_EXIT_CHECK_AFTER_ACCESS | UC_EXIT_CHECK_AFTER_HOOK)
 
 // Whether a pending exit change is the only reason the CPU is asked to exit.
 static inline bool uc_exit_only_for_exit_change(const uc_engine *uc)

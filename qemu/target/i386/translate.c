@@ -4813,6 +4813,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         return s->pc;
     }
 
+    // Unicorn: serve exit changes before this instruction's hooks run
+    check_exit_request_boundary(tcg_ctx);
+
     // Unicorn: callback might need to access to EFLAGS,
     // or want to stop emulation immediately
     if (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start)) {
@@ -4829,7 +4832,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         insn_hook = true;
         gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, env->uc, pc_start);
 
-        check_exit_request(tcg_ctx);
+        check_exit_request_after_hook(tcg_ctx);
 
         // Unicorn: Previous hook might change eflags to any state, let's sync it
         gen_compute_eflags(s);

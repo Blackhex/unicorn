@@ -14513,6 +14513,9 @@ static void disas_a64_insn(CPUARMState *env, DisasContext *s)
     s->insn = insn;
     s->base.pc_next += 4;
 
+    // Unicorn: serve exit changes before this instruction's hooks run
+    check_exit_request_boundary(env->uc->tcg_ctx);
+
     // Unicorn: trace this instruction on request
     if (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, s->pc_curr)) {
 
@@ -14522,7 +14525,7 @@ static void disas_a64_insn(CPUARMState *env, DisasContext *s)
 
         gen_uc_tracecode(tcg_ctx, 4, UC_HOOK_CODE_IDX, env->uc, s->pc_curr);
         // the callback might want to stop emulation immediately
-        check_exit_request(tcg_ctx);
+        check_exit_request_after_hook(tcg_ctx);
     }
 
     s->fp_access_checked = false;

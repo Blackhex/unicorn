@@ -87,6 +87,30 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
     tcg_temp_free_i32(tcg_ctx, tsize);
 }
 
+/*
+ * Unicorn: instruction-boundary exit check, emitted before an instruction's
+ * code hooks while exits can change. A pending exit change is served here, so
+ * a new exit stops this instruction before any of its hooks run.
+ */
+static inline void check_exit_request_boundary(TCGContext *tcg_ctx)
+{
+    if (tcg_ctx->uc->use_exits) {
+        check_exit_request(tcg_ctx);
+    }
+}
+
+/*
+ * Unicorn: exit check after an instruction's code hooks. It still serves stop
+ * and PC-change requests, but an exit change made by those hooks lets the
+ * instruction run once and is served at the next boundary.
+ */
+static inline void check_exit_request_after_hook(TCGContext *tcg_ctx)
+{
+    tcg_ctx->exit_check_marker = UC_EXIT_CHECK_AFTER_HOOK;
+    check_exit_request(tcg_ctx);
+    tcg_ctx->exit_check_marker = 0;
+}
+
 static inline void gen_uc_traceopcode(TCGContext *tcg_ctx, void* hook, TCGv_i64 arg1, TCGv_i64 arg2, uint32_t size, void *uc, uint64_t pc)
 {
     TCGv_ptr thook = tcg_const_ptr(tcg_ctx, hook);

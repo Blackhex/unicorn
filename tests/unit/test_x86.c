@@ -701,6 +701,125 @@ static void test_x86_smc_finite_count(void)
     OK(uc_close(uc));
 }
 
+typedef struct {
+    size_t writes;
+    size_t change_on_write;
+    bool disable_exits;
+    uint64_t exit;
+} x86_mem_exit_state;
+
+static void test_x86_mem_exit_hook(uc_engine *uc, uc_mem_type type,
+                                   uint64_t address, int size, int64_t value,
+                                   void *data)
+{
+    x86_mem_exit_state *state = data;
+
+    state->writes++;
+    if (state->writes != state->change_on_write) {
+        return;
+    }
+    if (state->disable_exits) {
+        TEST_CHECK(uc_ctl_exits_disable(uc) == UC_ERR_OK);
+    } else {
+        TEST_CHECK(uc_ctl_set_exits(uc, &state->exit, 1) == UC_ERR_OK);
+    }
+}
+
+static void test_x86_mem_hook_exit_next_instruction(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    x86_mem_exit_state state = {0};
+    uint64_t exits[] = {code_start + 0x3000};
+    uint64_t data = code_start + 0x2000;
+    uint64_t rcx = 0;
+    uint64_t rip;
+    size_t timed_out = 0;
+    // mov [rbx], rax; inc rcx (x4); jmp $
+    const char code[] = "\x48\x89\x03\x48\xff\xc1\x48\xff\xc1\x48\xff\xc1"
+                        "\x48\xff\xc1\xeb\xfe";
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, code, sizeof(code) - 1);
+    OK(uc_reg_write(uc, UC_X86_REG_RBX, &data));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &rcx));
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    state.change_on_write = 1;
+    state.exit = code_start + 6;
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, test_x86_mem_exit_hook,
+                   &state, 1, 0));
+    // No code hook and no count; the timeout only guards against a runaway.
+    OK(uc_emu_start(uc, code_start, 0, 10000000, 0));
+    OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+    OK(uc_reg_read(uc, UC_X86_REG_RCX, &rcx));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(timed_out == 0);
+    TEST_CHECK(state.writes == 1);
+    TEST_CHECK(rcx == 1);
+    TEST_MSG("rcx %" PRIu64 " rip 0x%" PRIx64, rcx, rip);
+    TEST_CHECK(rip == code_start + 6);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_close(uc));
+}
+
+static void test_x86_stale_exit_combined_cb(uc_engine *uc, uint64_t address,
+                                            uint32_t size, void *data)
+{
+    // Block callbacks report the six-byte block at address 0.
+    if (size == 6) {
+        (*(size_t *)data)++;
+    }
+}
+
+static void test_x86_combined_hook_skips_stale_exit_block(void)
+{
+    uc_engine *uc;
+    uc_hook mem_hook;
+    uc_hook combined_hook;
+    x86_mem_exit_state mem_state = {0};
+    size_t block_calls = 0;
+    uint64_t exits[] = {code_start + 0x3000};
+    uint64_t rsp = 0x21800;
+    uint64_t rip;
+    size_t timed_out = 0;
+    uc_err err;
+    // 0x000: pop rax; jmp 0x100
+    const char low[] = "\x58\xe9\xfa\x00\x00\x00";
+    // 0x100: call 0x0 (its push is the memory write; no boundary follows it)
+    const char caller[] = "\xe8\xfb\xfe\xff\xff";
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, caller, sizeof(caller) - 1);
+    OK(uc_mem_map(uc, 0, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x20000, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0, low, sizeof(low) - 1));
+    OK(uc_mem_write(uc, 0x100, caller, sizeof(caller) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    // Disabling exits on the third push makes `until` (0) the exit. Exit 0
+    // is never invalidated, so the direct link into the block at 0 survives.
+    mem_state.change_on_write = 3;
+    mem_state.disable_exits = true;
+    OK(uc_hook_add(uc, &mem_hook, UC_HOOK_MEM_WRITE, test_x86_mem_exit_hook,
+                   &mem_state, 1, 0));
+    OK(uc_hook_add(uc, &combined_hook, UC_HOOK_BLOCK | UC_HOOK_CODE,
+                   test_x86_stale_exit_combined_cb, &block_calls, 0, 0));
+    err = uc_emu_start(uc, 0x100, 0, 10000000, 0);
+    TEST_CHECK(err == UC_ERR_OK);
+    TEST_MSG("err %s", uc_strerror(err));
+    OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(timed_out == 0);
+    TEST_CHECK(mem_state.writes == 3);
+    TEST_CHECK(block_calls == 2);
+    TEST_MSG("block calls %zu", block_calls);
+    TEST_CHECK(rip == 0);
+    TEST_MSG("rip 0x%" PRIx64, rip);
+    OK(uc_hook_del(uc, combined_hook));
+    OK(uc_hook_del(uc, mem_hook));
+    OK(uc_close(uc));
+}
+
 static void test_x86_smc_mem_hook_callback(uc_engine *uc, uc_mem_type t,
                                            uint64_t addr, int size,
                                            uint64_t value, void *user_data)
@@ -2263,6 +2382,10 @@ TEST_LIST = {
     {"test_x86_smc_xor", test_x86_smc_xor},
     {"test_x86_smc_add", test_x86_smc_add},
     {"test_x86_smc_finite_count", test_x86_smc_finite_count},
+    {"test_x86_mem_hook_exit_next_instruction",
+     test_x86_mem_hook_exit_next_instruction},
+    {"test_x86_combined_hook_skips_stale_exit_block",
+     test_x86_combined_hook_skips_stale_exit_block},
     {"test_x86_smc_mem_hook", test_x86_smc_mem_hook},
     {"test_x86_mmio_uc_mem_rw", test_x86_mmio_uc_mem_rw},
     {"test_x86_sysenter", test_x86_sysenter},

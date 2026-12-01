@@ -10943,6 +10943,9 @@ static void disas_arm_insn(DisasContext *s, unsigned int insn)
         return;
     }
 
+    // Unicorn: serve exit changes before this instruction's hooks run
+    check_exit_request_boundary(tcg_ctx);
+
     // Unicorn: trace this instruction on request
     if (HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->pc_curr)) {
 
@@ -10951,7 +10954,7 @@ static void disas_arm_insn(DisasContext *s, unsigned int insn)
         
         gen_uc_tracecode(tcg_ctx, 4, UC_HOOK_CODE_IDX, s->uc, s->pc_curr);
         // the callback might want to stop emulation immediately
-        check_exit_request(tcg_ctx);
+        check_exit_request_after_hook(tcg_ctx);
     }
 
     if (cond == 0xf) {
@@ -11589,6 +11592,9 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     //   a single instruction.
     uc->no_exit_request = (dc->condexec_mask != 0);
 
+    // Unicorn: serve exit changes before this instruction's hooks run
+    check_exit_request_boundary(tcg_ctx);
+
     // Unicorn: trace this instruction on request
     insn_size = is_16bit ? 2 : 4;
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->base.pc_next - insn_size)) {
@@ -11602,7 +11608,7 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, uc, dc->base.pc_next - insn_size);
         }
         // the callback might want to stop emulation immediately
-        check_exit_request(tcg_ctx);
+        check_exit_request_after_hook(tcg_ctx);
     }
 
     tcg_ctx->pc_start = dc->base.pc_next - insn_size;

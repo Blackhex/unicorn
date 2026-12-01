@@ -672,6 +672,8 @@ struct TCGContext {
 #endif
 
     TCGv_i32 delay_slot_flag;
+    // Unicorn: marker passed by the next check_exit_request() (see uc_priv.h)
+    uint32_t exit_check_marker;
 
     TCGTempSet free_temps[TCG_TYPE_COUNT * 2];
     TCGTemp temps[TCG_MAX_TEMPS]; /* globals first, temps after */

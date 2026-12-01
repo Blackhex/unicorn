@@ -2860,15 +2860,12 @@ static void gen_check_exit_request(TCGContext *tcg_ctx, uint32_t marker)
     }
 
     TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
-    TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
+    TCGv_i32 tmp = tcg_const_i32(tcg_ctx, marker);
     // Unicorn:
     //    We CANT'T use brcondi_i32 here or we will fail liveness analysis
     //    because it marks the end of BB
     if (tcg_ctx->delay_slot_flag != NULL) {
-        tcg_gen_mov_i32(tcg_ctx, tmp, tcg_ctx->delay_slot_flag);
-    }
-    if (marker) {
-        tcg_gen_ori_i32(tcg_ctx, tmp, tmp, marker);
+        tcg_gen_ori_i32(tcg_ctx, tmp, tcg_ctx->delay_slot_flag, marker);
     }
     gen_helper_check_exit_request(tcg_ctx, puc, tmp);
     tcg_temp_free_i32(tcg_ctx, tmp);
@@ -2877,7 +2874,7 @@ static void gen_check_exit_request(TCGContext *tcg_ctx, uint32_t marker)
 
 void check_exit_request(TCGContext *tcg_ctx)
 {
-    gen_check_exit_request(tcg_ctx, 0);
+    gen_check_exit_request(tcg_ctx, tcg_ctx->exit_check_marker);
 }
 
 // The check after a guest memory access runs mid-instruction.

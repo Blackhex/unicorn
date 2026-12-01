@@ -6329,6 +6329,9 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         return;
     }
 
+    // Unicorn: serve exit changes before this instruction's hooks run
+    check_exit_request_boundary(tcg_ctx);
+
     // Unicorn: trace this instruction on request
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->pc)) {
 
@@ -6337,7 +6340,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
         gen_uc_tracecode(tcg_ctx, 2, UC_HOOK_CODE_IDX, uc, dc->pc);
         // the callback might want to stop emulation immediately
-        check_exit_request(tcg_ctx);
+        check_exit_request_after_hook(tcg_ctx);
     }
 
     insn = read_im16(env, dc);

@@ -1385,7 +1385,6 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
         return;
     }
     uc->emu_counter[level]++;
-    uc->emu_charge_unchecked = true;
     uc->emu_charge_open[level] = true;
     uc->emu_charge_address[level] = address;
     // printf(":: emu counter = %u, at %lx\n", uc->emu_counter[level], address);
@@ -1434,7 +1433,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     bool nested = uc->nested_level != 0;
     bool parent_stop_request = uc->stop_request;
     bool parent_exit_change_pending = uc->exit_change_pending;
-    bool parent_charge_unchecked = uc->emu_charge_unchecked;
+    uint64_t parent_exits_version = uc->exits_version;
     int32_t parent_exit_request =
         uc->cpu == NULL ? 0 : uc->cpu->exit_request;
     int32_t parent_tcg_exit_req =
@@ -1608,7 +1607,6 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     }
 
     uc->exit_change_pending = false;
-    uc->emu_charge_unchecked = false;
     uc->timed_out_level[emulation_level] = false;
     uc->level_done[emulation_level] = false;
 
@@ -1646,7 +1644,13 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         }
         uc->cpu->cflags_next_tb = parent_cflags;
         uc->exit_change_pending = parent_exit_change_pending;
-        uc->emu_charge_unchecked = parent_charge_unchecked;
+        // Exits changed by the child also invalidate the parent's TB.
+        if (uc->exits_version != parent_exits_version) {
+            uc->exit_change_pending = true;
+            uc->cpu->exit_request = 1;
+            uc->cpu->tcg_exit_req = 1;
+            uc->cpu->icount_decr_ptr->u16.high = -1;
+        }
     }
 
     uc->nested_level--;
@@ -2765,11 +2769,6 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
             break;
         }
     }
-
-    // No exit check follows a no-stop dispatch, so its instruction retires.
-    if (not_allow_stop && index == UC_HOOK_CODE_IDX) {
-        uc->emu_charge_unchecked = false;
-    }
 }
 
 UNICORN_EXPORT
@@ -3254,8 +3253,10 @@ static void uc_invalidate_current_exits(uc_engine *uc)
 
 // Apply an exit change at the next instruction boundary: request a plain CPU
 // exit (no stop and no quit, so PC sync stays intact) and let the dispatcher
-// retranslate under the new exits_version. The exit check that performs the
-// exit refunds the count charge of the instruction it restarts.
+// retranslate under the new exits_version. Checks inside the current
+// instruction ignore it, so the instruction runs and is counted once and its
+// hooks fire once; boundary checks (emitted while exits are in use), the TB
+// start check and the dispatcher serve it before the next instruction's hooks.
 static void uc_exits_changed(uc_engine *uc)
 {
     uc->exits_version++;

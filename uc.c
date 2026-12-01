@@ -1434,6 +1434,9 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     bool parent_stop_request = uc->stop_request;
     bool parent_exit_change_pending = uc->exit_change_pending;
     uint64_t parent_exits_version = uc->exits_version;
+    bool parent_block_hooks_done = uc->block_hooks_done;
+    uint64_t parent_block_hooks_done_pc = uc->block_hooks_done_pc;
+    uint64_t parent_block_dispatch_pc = uc->block_dispatch_pc;
     int32_t parent_exit_request =
         uc->cpu == NULL ? 0 : uc->cpu->exit_request;
     int32_t parent_tcg_exit_req =
@@ -1607,6 +1610,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     }
 
     uc->exit_change_pending = false;
+    uc->block_hooks_done = false;
     uc->timed_out_level[emulation_level] = false;
     uc->level_done[emulation_level] = false;
 
@@ -1644,6 +1648,9 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         }
         uc->cpu->cflags_next_tb = parent_cflags;
         uc->exit_change_pending = parent_exit_change_pending;
+        uc->block_hooks_done = parent_block_hooks_done;
+        uc->block_hooks_done_pc = parent_block_hooks_done_pc;
+        uc->block_dispatch_pc = parent_block_dispatch_pc;
         // Exits changed by the child also invalidate the parent's TB.
         if (uc->exits_version != parent_exits_version) {
             uc->exit_change_pending = true;
@@ -2654,6 +2661,9 @@ void helper_uc_tracecode_inline(void *handle, uint64_t address, uint32_t size,
         uc_emu_stop(uc);
         return;
     }
+    if (hook->type == UC_HOOK_BLOCK && !uc_block_dispatch_begin(uc, address)) {
+        return;
+    }
 
     JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
         uc, address, size, hook->user_data));
@@ -2705,6 +2715,10 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
         if (uc_emu_count_exhausted(uc) ||
             uc_addr_is_exit(uc, (uint64_t)address)) {
             uc_emu_stop(uc);
+            return;
+        }
+        if (!uc->stop_request &&
+            !uc_block_dispatch_begin(uc, (uint64_t)address)) {
             return;
         }
     }

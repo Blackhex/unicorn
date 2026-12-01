@@ -4,6 +4,7 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 const uint64_t code_start = 0x1000;
 const uint64_t code_len = 0x4000;
@@ -678,9 +679,10 @@ static void test_arm64_dynamic_exit_invalidates_cached_target(void)
     OK(uc_emu_start(uc, code_start, 0, 0, 0));
     OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
     TEST_CHECK(state.changed);
-    TEST_CHECK(state.blocks == 2);
+    // One block entry: the restart for the exit change does not repeat the
+    // block callback that made the change.
+    TEST_CHECK(state.blocks == 1);
     TEST_CHECK(state.addresses[0] == code_start);
-    TEST_CHECK(state.addresses[1] == code_start);
     TEST_CHECK(pc == code_start + 8);
     OK(uc_hook_del(uc, hook));
     OK(uc_close(uc));
@@ -1579,6 +1581,260 @@ static void test_arm64_mem_hook_exit_next_instruction_unbounded(void)
     OK(uc_close(uc));
 }
 
+#define TEST_ARM64_BRK "\x00\x00\x20\xd4"
+
+typedef struct {
+    size_t calls;
+    bool once;
+    bool child;
+    bool entered;
+    uc_err child_error;
+} block_exit_state;
+
+static void test_arm64_block_exit_hook(uc_engine *uc, uint64_t address,
+                                       uint32_t size, void *data)
+{
+    block_exit_state *state = data;
+    uint64_t exits[] = {code_start + 16};
+
+    state->calls++;
+    if (state->child) {
+        // The child's code hook changes the exits on the parent's behalf.
+        if (!state->entered) {
+            state->entered = true;
+            state->child_error =
+                uc_emu_start(uc, code_start + 0x100, 0, 0, 1);
+        }
+        return;
+    }
+    if (!state->once || state->calls == 1) {
+        uc_ctl_set_exits(uc, exits, 1);
+    }
+}
+
+static void test_arm64_child_sets_exits_hook(uc_engine *uc, uint64_t address,
+                                             uint32_t size, void *data)
+{
+    uint64_t exits[] = {code_start + 16};
+    TEST_CHECK(uc_ctl_set_exits(uc, exits, 1) == UC_ERR_OK);
+}
+
+// add x0, #1 (x4); brk #0, with exits [code_start + 16]. Every block hook in
+// @states re-sets the exits; the run must reach the exit with each block
+// callback fired once for the single block entry.
+static void test_arm64_block_exit_run(block_exit_state *states,
+                                      size_t hook_count, size_t count)
+{
+    uc_engine *uc;
+    uc_hook hooks[2];
+    uc_hook child_hook = 0;
+    uint64_t exits[] = {code_start + 16};
+    uint64_t x0 = 0;
+    uint64_t pc;
+    size_t timed_out;
+    const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1
+        TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1 TEST_ARM64_BRK;
+    const char child[] = TEST_ARM64_NOP;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_mem_write(uc, code_start + 0x100, child, sizeof(child) - 1));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    for (size_t i = 0; i < hook_count; i++) {
+        OK(uc_hook_add(uc, &hooks[i], UC_HOOK_BLOCK,
+                       test_arm64_block_exit_hook, &states[i], code_start,
+                       code_start + 0xff));
+    }
+    if (states[0].child) {
+        OK(uc_hook_add(uc, &child_hook, UC_HOOK_CODE,
+                       test_arm64_child_sets_exits_hook, NULL,
+                       code_start + 0x100, code_start + 0x100));
+    }
+    OK(uc_emu_start(uc, code_start, 0, 300000, count));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    timed_out = test_arm64_query_timed_out(uc);
+    TEST_CHECK(timed_out == 0);
+    TEST_CHECK(x0 == 4);
+    TEST_MSG("x0 %" PRIu64 " pc 0x%" PRIx64 " calls %zu", x0, pc,
+             states[0].calls);
+    TEST_CHECK(pc == code_start + 16);
+    for (size_t i = 0; i < hook_count; i++) {
+        TEST_CHECK(states[i].calls == 1);
+        TEST_MSG("hook %zu calls %zu", i, states[i].calls);
+    }
+    if (child_hook) {
+        OK(uc_hook_del(uc, child_hook));
+    }
+    for (size_t i = 0; i < hook_count; i++) {
+        OK(uc_hook_del(uc, hooks[i]));
+    }
+    OK(uc_close(uc));
+}
+
+static void test_arm64_block_hook_exit_every_call_unbounded(void)
+{
+    block_exit_state state = {0};
+    test_arm64_block_exit_run(&state, 1, 0);
+}
+
+static void test_arm64_block_hook_exit_every_call_counted(void)
+{
+    block_exit_state state = {0};
+    test_arm64_block_exit_run(&state, 1, 10);
+}
+
+static void test_arm64_two_block_hooks_exit_every_call(void)
+{
+    block_exit_state states[2] = {{0}};
+    test_arm64_block_exit_run(states, 2, 0);
+}
+
+static void test_arm64_block_hook_exit_once(void)
+{
+    block_exit_state state = {0};
+    state.once = true;
+    test_arm64_block_exit_run(&state, 1, 0);
+    memset(&state, 0, sizeof(state));
+    state.once = true;
+    test_arm64_block_exit_run(&state, 1, 50);
+}
+
+static void test_arm64_block_hook_nested_child_exit(void)
+{
+    block_exit_state state = {0};
+    state.child = true;
+    test_arm64_block_exit_run(&state, 1, 50);
+    TEST_CHECK(state.entered);
+    TEST_CHECK(state.child_error == UC_ERR_OK);
+}
+
+typedef struct {
+    size_t block_a;
+    size_t block_b;
+    size_t branches;
+} linked_exit_state;
+
+static void test_arm64_linked_exit_block_cb(uc_engine *uc, uint64_t address,
+                                            uint32_t size, void *data)
+{
+    linked_exit_state *state = data;
+    if (address == code_start) {
+        state->block_a++;
+    } else if (address == code_start + 0x10) {
+        state->block_b++;
+    }
+}
+
+static void test_arm64_linked_exit_branch_cb(uc_engine *uc, uint64_t address,
+                                             uint32_t size, void *data)
+{
+    linked_exit_state *state = data;
+    uint64_t exits[1];
+
+    // Passes 1-2 and 4 keep the exits so A and B get direct-linked; pass 3
+    // re-sets a distant exit and pass 5 stops at A's next entry.
+    state->branches++;
+    if (state->branches == 3) {
+        exits[0] = code_start + 0x3000;
+    } else if (state->branches == 5) {
+        exits[0] = code_start;
+    } else {
+        return;
+    }
+    uc_ctl_set_exits(uc, exits, 1);
+}
+
+static void test_arm64_linked_block_counts_with_exit_changes(void)
+{
+    uc_engine *uc;
+    uc_hook block_hook;
+    uc_hook branch_hook;
+    linked_exit_state state = {0};
+    uint64_t exits[] = {code_start + 0x3000};
+    uint64_t x0 = 0, x1 = 0, pc;
+    // A 0x1000: add x0, #1; b 0x1010
+    // B 0x1010: add x1, x1, #1; b 0x1000
+    const char code[] = TEST_ARM64_ADD_X0_1 "\x03\x00\x00\x14"
+        TEST_ARM64_NOP TEST_ARM64_NOP "\x21\x04\x00\x91"
+            "\xfb\xff\xff\x17";
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X1, &x1));
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    OK(uc_hook_add(uc, &block_hook, UC_HOOK_BLOCK,
+                   test_arm64_linked_exit_block_cb, &state, 1, 0));
+    OK(uc_hook_add(uc, &branch_hook, UC_HOOK_CODE,
+                   test_arm64_linked_exit_branch_cb, &state, code_start + 4,
+                   code_start + 4));
+    OK(uc_emu_start(uc, code_start, 0, TEST_ARM64_RUN_BOUND_US, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X1, &x1));
+    OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    TEST_CHECK(test_arm64_query_timed_out(uc) == 0);
+    TEST_CHECK(x0 == 5);
+    TEST_CHECK(x1 == 5);
+    TEST_CHECK(pc == code_start);
+    TEST_CHECK(state.block_a == x0);
+    TEST_CHECK(state.block_b == x1);
+    TEST_MSG("A %zu B %zu x0 %" PRIu64 " x1 %" PRIu64, state.block_a,
+             state.block_b, x0, x1);
+    OK(uc_hook_del(uc, branch_hook));
+    OK(uc_hook_del(uc, block_hook));
+    OK(uc_close(uc));
+}
+
+static void test_arm64_enable_exits_hook(uc_engine *uc, uint64_t address,
+                                         uint32_t size, void *data)
+{
+    uint64_t exits[] = {code_start + 8, code_start + 16};
+
+    if ((*(size_t *)data)++ != 0) {
+        return;
+    }
+    TEST_CHECK(uc_ctl_exits_enable(uc) == UC_ERR_OK);
+    TEST_CHECK(uc_ctl_set_exits(uc, exits, 2) == UC_ERR_OK);
+}
+
+// Documented carve-out (unicorn.h): enabling exits from a hook takes effect at
+// the next translated block, so code_start + 8 in the current block is passed.
+static void test_arm64_enable_exits_from_hook_next_block(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    size_t calls = 0;
+    uint64_t x0 = 0, pc;
+    uc_err err;
+    // 0x1000: add x0 (x3); b 0x1010   0x1010: add x0 (x2); brk
+    const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1
+        TEST_ARM64_ADD_X0_1 "\x01\x00\x00\x14" TEST_ARM64_ADD_X0_1
+            TEST_ARM64_ADD_X0_1 TEST_ARM64_BRK;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_arm64_enable_exits_hook,
+                   &calls, code_start, code_start));
+    err = uc_emu_start(uc, code_start, code_start + 0x100,
+                       TEST_ARM64_RUN_BOUND_US, 0);
+    TEST_CHECK(err == UC_ERR_OK);
+    TEST_MSG("err %s", uc_strerror(err));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    TEST_CHECK(test_arm64_query_timed_out(uc) == 0);
+    TEST_CHECK(calls == 1);
+    TEST_CHECK(x0 == 3);
+    TEST_MSG("x0 %" PRIu64 " pc 0x%" PRIx64, x0, pc);
+    TEST_CHECK(pc == code_start + 16);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_close(uc));
+}
+
 static bool
 test_arm64_block_invalid_mem_read_write_sync_cb(uc_engine *uc, int type,
                                                 uint64_t address, int size,
@@ -2013,6 +2269,20 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
               test_arm64_nested_child_exit_change_reaches_parent},
              {"test_arm64_mem_hook_exit_next_instruction_unbounded",
               test_arm64_mem_hook_exit_next_instruction_unbounded},
+             {"test_arm64_block_hook_exit_every_call_unbounded",
+              test_arm64_block_hook_exit_every_call_unbounded},
+             {"test_arm64_block_hook_exit_every_call_counted",
+              test_arm64_block_hook_exit_every_call_counted},
+             {"test_arm64_two_block_hooks_exit_every_call",
+              test_arm64_two_block_hooks_exit_every_call},
+             {"test_arm64_block_hook_exit_once",
+              test_arm64_block_hook_exit_once},
+             {"test_arm64_block_hook_nested_child_exit",
+              test_arm64_block_hook_nested_child_exit},
+             {"test_arm64_linked_block_counts_with_exit_changes",
+              test_arm64_linked_block_counts_with_exit_changes},
+             {"test_arm64_enable_exits_from_hook_next_block",
+              test_arm64_enable_exits_from_hook_next_block},
              {"test_arm64_block_invalid_mem_read_write_sync",
               test_arm64_block_invalid_mem_read_write_sync},
              {"test_arm64_mmu", test_arm64_mmu},

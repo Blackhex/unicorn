@@ -83,7 +83,11 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     // tcg_dump_ops(tcg_ctx, false, "translator loop");
 
     /* Start translating.  */
+    if (block_hook) {
+        tcg_ctx->exit_check_marker = UC_EXIT_CHECK_AFTER_BLOCK_HOOK;
+    }
     gen_tb_start(tcg_ctx, db->tb);
+    tcg_ctx->exit_check_marker = 0;
     // tcg_dump_ops(tcg_ctx, false, "tb start");
 
     ops->tb_start(db, cpu);

@@ -173,13 +173,16 @@ void HELPER(exit_atomic)(CPUArchState *env)
 void HELPER(check_exit_request)(void *p, uint32_t flags) {
     uc_engine *uc = p;
     bool mid_insn = flags & UC_EXIT_CHECK_MID_INSN;
-    uint32_t in_delay_slot = flags & ~UC_EXIT_CHECK_MID_INSN;
+    bool after_block_hook = flags & UC_EXIT_CHECK_AFTER_BLOCK_HOOK;
+    uint32_t in_delay_slot = flags & ~UC_EXIT_CHECK_MARKERS;
 
     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
+        bool exit_change_only = uc_exit_only_for_exit_change(uc);
+
         // An exit change is served only at an instruction boundary, before
         // the instruction's hooks run. Checks after a memory access or after
         // the code hooks let the current instruction run exactly once.
-        if (mid_insn && uc_exit_only_for_exit_change(uc)) {
+        if (mid_insn && exit_change_only) {
             return;
         }
 
@@ -192,6 +195,10 @@ void HELPER(check_exit_request)(void *p, uint32_t flags) {
         }
         uc->cpu->tcg_exit_req = 0;
         uc->exit_change_pending = false;
+        // Restarting this TB start for an exit change must not repeat the
+        // block callbacks that already ran for this entry.
+        uc->block_hooks_done = after_block_hook && exit_change_only;
+        uc->block_hooks_done_pc = uc->block_dispatch_pc;
 
         if (uc->skip_sync_pc_on_exit) {
             uc->skip_sync_pc_on_exit = false;

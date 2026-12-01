@@ -647,6 +647,15 @@ may call:
 After that, all exits setup previously would be cleared and @until parameter
 would take effect again.
 
+Exits may be changed from hooks while emulation runs. While exits are enabled,
+a change takes effect at the next instruction boundary: the instruction whose
+hooks made the change still runs once, and a new exit at the next instruction
+stops there before that instruction's hooks run.
+
+Enable exits before uc_emu_start; enabling them from a hook takes effect at the
+next translated block. Instructions after the hook in the current translated
+block still run even if they reach a newly configured exit.
+
 See sample_ctl.c for a detailed example.
 
 */

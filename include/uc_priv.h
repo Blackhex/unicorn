@@ -416,6 +416,11 @@ struct uc_struct {
     // An exit change is served at the next instruction boundary, before any
     // hook of that instruction runs.
     bool exit_change_pending;
+    // A served exit change restarted the TB at block_hooks_done_pc after its
+    // block callbacks ran; the re-entry skips them once.
+    bool block_hooks_done;
+    uint64_t block_hooks_done_pc;
+    uint64_t block_dispatch_pc; // address of the latest block dispatch
     // Last instruction charged by the count hook, per nested level.
     bool emu_charge_open[UC_MAX_NESTED_LEVEL];
     uint64_t emu_charge_address[UC_MAX_NESTED_LEVEL];
@@ -559,6 +564,22 @@ static inline bool uc_emu_count_exhausted(const uc_engine *uc)
 #define UC_EXIT_CHECK_AFTER_HOOK 0x20000000u
 #define UC_EXIT_CHECK_MID_INSN                                                 \
     (UC_EXIT_CHECK_AFTER_ACCESS | UC_EXIT_CHECK_AFTER_HOOK)
+// Marks the TB-start check of a TB whose block hooks run just before it.
+#define UC_EXIT_CHECK_AFTER_BLOCK_HOOK 0x10000000u
+#define UC_EXIT_CHECK_MARKERS                                                  \
+    (UC_EXIT_CHECK_MID_INSN | UC_EXIT_CHECK_AFTER_BLOCK_HOOK)
+
+// Block dispatch at @address: false when its callbacks already ran for this
+// block entry before an exit change restarted the TB (one-shot token).
+static inline bool uc_block_dispatch_begin(uc_engine *uc, uint64_t address)
+{
+    bool already_ran =
+        uc->block_hooks_done && uc->block_hooks_done_pc == address;
+
+    uc->block_hooks_done = false;
+    uc->block_dispatch_pc = address;
+    return !already_ran;
+}
 
 // Whether a pending exit change is the only reason the CPU is asked to exit.
 static inline bool uc_exit_only_for_exit_change(const uc_engine *uc)

@@ -27,8 +27,10 @@ void qemu_thread_exit(struct uc_struct *uc, void *retval);
  * A manual-reset event: once set it stays set until reset. A timed wait
  * returns true if the event is set, false otherwise; it may return false
  * before the timeout elapses, so callers re-check their own deadline.
+ * qemu_event_init returns false if the event could not be created; waiting
+ * on such an event then just sleeps briefly.
  */
-void qemu_event_init(QemuEvent *ev, bool init);
+bool qemu_event_init(QemuEvent *ev, bool init);
 void qemu_event_destroy(QemuEvent *ev);
 void qemu_event_set(QemuEvent *ev);
 void qemu_event_reset(QemuEvent *ev);

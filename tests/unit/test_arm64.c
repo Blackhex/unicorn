@@ -1330,17 +1330,53 @@ static void test_arm64_timed_runs_finish_promptly(void)
     OK(uc_close(uc));
 }
 
+// CPU time consumed by every thread of this process, in milliseconds.
+static uint64_t test_arm64_process_cpu_ms(void)
+{
+#if defined(_WIN32)
+    FILETIME created, exited, kernel, user;
+    ULARGE_INTEGER k, u;
+
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    k.LowPart = kernel.dwLowDateTime;
+    k.HighPart = kernel.dwHighDateTime;
+    u.LowPart = user.dwLowDateTime;
+    u.HighPart = user.dwHighDateTime;
+    return (k.QuadPart + u.QuadPart) / 10000;
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &now);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+#endif
+}
+
+static void test_arm64_sleep_once_hook(uc_engine *uc, uint64_t address,
+                                       uint32_t size, void *data)
+{
+    bool *armed = data;
+
+    if (*armed) {
+        *armed = false;
+        test_arm64_sleep_ms(300);
+    }
+}
+
 static void test_arm64_prompt_finish_keeps_next_timeout(void)
 {
     uc_engine *uc;
+    uc_hook hook;
     uint64_t x0 = 0;
-    uint64_t started, elapsed_ms;
+    uint64_t started, elapsed_ms, cpu_ms;
+    bool sleep_armed = false;
     const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1;
     const char loop[] = TEST_ARM64_B_SELF;
 
     uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
                     UC_CPU_ARM64_A72);
     OK(uc_mem_write(uc, code_start + 0x100, loop, sizeof(loop) - 1));
+    OK(uc_mem_write(uc, code_start + 0x200, loop, sizeof(loop) - 1));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_arm64_sleep_once_hook,
+                   &sleep_armed, code_start + 0x200, code_start + 0x200));
     OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
     // Alternate so each timed-out run follows a promptly finished one at the
     // same level, and each prompt run follows a timer that already fired.
@@ -1356,10 +1392,49 @@ static void test_arm64_prompt_finish_keeps_next_timeout(void)
         // 100 ms timeout, less one coarse tick of the millisecond clock.
         TEST_CHECK_(elapsed_ms >= 80, "round %d ran %" PRIu64
                     " ms (>= 80) before timing out", round, elapsed_ms);
+
+        OK(uc_emu_start(uc, code_start, code_start + 8, 1000000, 2));
+        TEST_CHECK(test_arm64_query_timed_out(uc) == 0);
+
+        // The guest sleeps in a hook through the whole 100 ms timeout, so the
+        // timer's own CPU time dominates: a timer woken by the previous run's
+        // stale signal would spin for those 100 ms instead of blocking.
+        sleep_armed = true;
+        cpu_ms = test_arm64_process_cpu_ms();
+        OK(uc_emu_start(uc, code_start + 0x200, 0, 100000, 0));
+        cpu_ms = test_arm64_process_cpu_ms() - cpu_ms;
+        TEST_CHECK_(test_arm64_query_timed_out(uc) == 1,
+                    "round %d sleeping run reports a timeout", round);
+        TEST_CHECK_(cpu_ms < 50, "round %d sleeping run used %" PRIu64
+                    " ms of CPU (< 50)", round, cpu_ms);
     }
     OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
-    TEST_CHECK(x0 == 6);
+    TEST_CHECK(x0 == 12);
     TEST_MSG("x0 %" PRIu64, x0);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_close(uc));
+}
+
+static void test_arm64_unbounded_timeout_run_finishes(void)
+{
+    uc_engine *uc;
+    uint64_t x0 = 0;
+    uint64_t started, elapsed_ms;
+    const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+    started = test_arm64_now_ms();
+    // The largest timeout must neither fire nor delay the finished run.
+    OK(uc_emu_start(uc, code_start, code_start + 8, UINT64_MAX, 2));
+    elapsed_ms = test_arm64_now_ms() - started;
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(x0 == 2);
+    TEST_MSG("x0 %" PRIu64, x0);
+    TEST_CHECK(test_arm64_query_timed_out(uc) == 0);
+    TEST_CHECK(elapsed_ms < 1000);
+    TEST_MSG("run took %" PRIu64 " ms", elapsed_ms);
     OK(uc_close(uc));
 }
 
@@ -2527,6 +2602,8 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
               test_arm64_timed_runs_finish_promptly},
              {"test_arm64_prompt_finish_keeps_next_timeout",
               test_arm64_prompt_finish_keeps_next_timeout},
+             {"test_arm64_unbounded_timeout_run_finishes",
+              test_arm64_unbounded_timeout_run_finishes},
              {"test_arm64_count_bound_reuses_translations",
               test_arm64_count_bound_reuses_translations},
              {"test_arm64_combined_hook_skips_stale_exit_block",

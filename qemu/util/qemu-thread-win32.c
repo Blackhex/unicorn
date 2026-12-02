@@ -176,12 +176,14 @@ HANDLE qemu_thread_get_handle(QemuThread *thread)
     return handle;
 }
 
-void qemu_event_init(QemuEvent *ev, bool init)
+bool qemu_event_init(QemuEvent *ev, bool init)
 {
     ev->event = CreateEvent(NULL, TRUE, init, NULL);
     if (!ev->event) {
         error_exit(GetLastError(), __func__);
+        return false;
     }
+    return true;
 }
 
 void qemu_event_destroy(QemuEvent *ev)
@@ -194,22 +196,37 @@ void qemu_event_destroy(QemuEvent *ev)
 
 void qemu_event_set(QemuEvent *ev)
 {
-    SetEvent(ev->event);
+    if (ev->event) {
+        SetEvent(ev->event);
+    }
 }
 
 void qemu_event_reset(QemuEvent *ev)
 {
-    ResetEvent(ev->event);
+    if (ev->event) {
+        ResetEvent(ev->event);
+    }
 }
 
 bool qemu_event_timedwait(QemuEvent *ev, int64_t timeout_ns)
 {
     DWORD ms = 0;
+    DWORD result = WAIT_FAILED;
 
     if (timeout_ns > 0) {
-        // Round up so a positive timeout never becomes a non-blocking poll.
-        int64_t rounded = (timeout_ns + 999999) / 1000000;
+        // Round up so a positive timeout never becomes a non-blocking poll;
+        // dividing first cannot overflow near INT64_MAX.
+        int64_t rounded =
+            timeout_ns / 1000000 + (timeout_ns % 1000000 != 0);
         ms = rounded >= INFINITE ? INFINITE - 1 : (DWORD)rounded;
     }
-    return WaitForSingleObject(ev->event, ms) == WAIT_OBJECT_0;
+    if (ev->event) {
+        result = WaitForSingleObject(ev->event, ms);
+    }
+    if (result == WAIT_FAILED) {
+        // Without a usable event, sleep briefly rather than spin.
+        Sleep(ms < 1 ? ms : 1);
+        return false;
+    }
+    return result == WAIT_OBJECT_0;
 }

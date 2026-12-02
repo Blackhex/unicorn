@@ -81,7 +81,7 @@ void *qemu_thread_join(QemuThread *thread)
     return ret;
 }
 
-void qemu_event_init(QemuEvent *ev, bool init)
+bool qemu_event_init(QemuEvent *ev, bool init)
 {
     pthread_condattr_t attr;
     int err;
@@ -104,6 +104,7 @@ void qemu_event_init(QemuEvent *ev, bool init)
     }
     pthread_condattr_destroy(&attr);
     ev->value = init;
+    return true;
 }
 
 void qemu_event_destroy(QemuEvent *ev)

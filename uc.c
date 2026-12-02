@@ -1374,9 +1374,10 @@ static void enable_emu_timer(uc_engine *uc, int level, uint64_t timeout)
     uc->timer_args[level].level = level;
     // The previous timer of this level has been joined, so clearing its
     // wake-up here cannot race with it, and cannot end the new timer early.
+    // A failed creation stays not ready, so the next run retries it.
     if (!uc->timer_wake_ready[level]) {
-        qemu_event_init(&uc->timer_wake[level], false);
-        uc->timer_wake_ready[level] = true;
+        uc->timer_wake_ready[level] =
+            qemu_event_init(&uc->timer_wake[level], false);
     } else {
         qemu_event_reset(&uc->timer_wake[level]);
     }

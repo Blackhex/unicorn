@@ -9,6 +9,10 @@ struct QemuThread {
     unsigned tid;
 };
 
+struct QemuEvent {
+    HANDLE event;
+};
+
 /* Only valid for joinable threads.  */
 HANDLE qemu_thread_get_handle(struct QemuThread *thread);
 

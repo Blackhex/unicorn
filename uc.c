@@ -773,6 +773,14 @@ uc_err uc_close(uc_engine *uc)
         return UC_ERR_HANDLE;
     }
 
+    // Every timer has been joined by its uc_emu_start.
+    for (i = 0; i < UC_MAX_NESTED_LEVEL; i++) {
+        if (uc->timer_wake_ready[i]) {
+            qemu_event_destroy(&uc->timer_wake[i]);
+            uc->timer_wake_ready[i] = false;
+        }
+    }
+
     if (!uc->init_done) {
         free(uc);
         return UC_ERR_OK;
@@ -1311,8 +1319,6 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
     }
 }
 
-#define TIMEOUT_STEP 2 // microseconds
-
 static inline void uc_timer_barrier(void)
 {
 #if defined(_WIN32)
@@ -1329,13 +1335,25 @@ static void *_timeout_fn(void *arg)
     int level = timer->level;
     int64_t current_time = get_clock();
 
-    do {
-        usleep(TIMEOUT_STEP);
+    for (;;) {
+        uint64_t elapsed, remaining;
+
+        uc_timer_barrier();
         // perhaps this invocation is even done before timeout?
         if (uc->level_done[level]) {
             break;
         }
-    } while ((uint64_t)(get_clock() - current_time) < uc->timeouts[level]);
+        elapsed = (uint64_t)(get_clock() - current_time);
+        if (elapsed >= uc->timeouts[level]) {
+            break;
+        }
+        // Woken early by uc_emu_start when the invocation finishes; a
+        // spurious or early return just re-checks the deadline.
+        remaining = uc->timeouts[level] - elapsed;
+        qemu_event_timedwait(&uc->timer_wake[level],
+                             remaining > INT64_MAX ? INT64_MAX
+                                                   : (int64_t)remaining);
+    }
 
     // timeout before this invocation is done?
     if (!uc->level_done[level]) {
@@ -1354,6 +1372,14 @@ static void enable_emu_timer(uc_engine *uc, int level, uint64_t timeout)
     uc->timeouts[level] = timeout;
     uc->timer_args[level].uc = uc;
     uc->timer_args[level].level = level;
+    // The previous timer of this level has been joined, so clearing its
+    // wake-up here cannot race with it, and cannot end the new timer early.
+    if (!uc->timer_wake_ready[level]) {
+        qemu_event_init(&uc->timer_wake[level], false);
+        uc->timer_wake_ready[level] = true;
+    } else {
+        qemu_event_reset(&uc->timer_wake[level]);
+    }
     qemu_thread_create(uc, &uc->timers[level], "timeout", _timeout_fn,
                        &uc->timer_args[level], QEMU_THREAD_JOINABLE);
 }
@@ -1633,6 +1659,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     uc->level_done[emulation_level] = true;
     uc_timer_barrier();
     if (run && timeout) {
+        qemu_event_set(&uc->timer_wake[emulation_level]);
         qemu_thread_join(&uc->timers[emulation_level]);
     }
     uc->timed_out = uc->timed_out_level[emulation_level];

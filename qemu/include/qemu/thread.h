@@ -6,6 +6,7 @@
 
 struct uc_struct;
 typedef struct QemuThread QemuThread;
+typedef struct QemuEvent QemuEvent;
 
 #if defined(_WIN32) && !defined(__MINGW32__)
 #include "qemu/thread-win32.h"
@@ -21,5 +22,16 @@ int qemu_thread_create(struct uc_struct *uc, QemuThread *thread, const char *nam
                         void *arg, int mode);
 void *qemu_thread_join(QemuThread *thread);
 void qemu_thread_exit(struct uc_struct *uc, void *retval);
+
+/*
+ * A manual-reset event: once set it stays set until reset. A timed wait
+ * returns true if the event is set, false otherwise; it may return false
+ * before the timeout elapses, so callers re-check their own deadline.
+ */
+void qemu_event_init(QemuEvent *ev, bool init);
+void qemu_event_destroy(QemuEvent *ev);
+void qemu_event_set(QemuEvent *ev);
+void qemu_event_reset(QemuEvent *ev);
+bool qemu_event_timedwait(QemuEvent *ev, int64_t timeout_ns);
 
 #endif

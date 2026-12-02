@@ -175,3 +175,41 @@ HANDLE qemu_thread_get_handle(QemuThread *thread)
     LeaveCriticalSection(&data->cs);
     return handle;
 }
+
+void qemu_event_init(QemuEvent *ev, bool init)
+{
+    ev->event = CreateEvent(NULL, TRUE, init, NULL);
+    if (!ev->event) {
+        error_exit(GetLastError(), __func__);
+    }
+}
+
+void qemu_event_destroy(QemuEvent *ev)
+{
+    if (ev->event) {
+        CloseHandle(ev->event);
+        ev->event = NULL;
+    }
+}
+
+void qemu_event_set(QemuEvent *ev)
+{
+    SetEvent(ev->event);
+}
+
+void qemu_event_reset(QemuEvent *ev)
+{
+    ResetEvent(ev->event);
+}
+
+bool qemu_event_timedwait(QemuEvent *ev, int64_t timeout_ns)
+{
+    DWORD ms = 0;
+
+    if (timeout_ns > 0) {
+        // Round up so a positive timeout never becomes a non-blocking poll.
+        int64_t rounded = (timeout_ns + 999999) / 1000000;
+        ms = rounded >= INFINITE ? INFINITE - 1 : (DWORD)rounded;
+    }
+    return WaitForSingleObject(ev->event, ms) == WAIT_OBJECT_0;
+}

@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <signal.h>
 #include <string.h>
+#include <errno.h>
+#include <time.h>
 #include "qemu/thread.h"
 
 static void error_exit(int err, const char *msg)
@@ -77,4 +79,83 @@ void *qemu_thread_join(QemuThread *thread)
         error_exit(err, __func__);
     }
     return ret;
+}
+
+void qemu_event_init(QemuEvent *ev, bool init)
+{
+    pthread_condattr_t attr;
+    int err;
+
+    err = pthread_mutex_init(&ev->lock, NULL);
+    if (err) {
+        error_exit(err, __func__);
+    }
+    err = pthread_condattr_init(&attr);
+    if (err) {
+        error_exit(err, __func__);
+    }
+    ev->monotonic = false;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__) && !defined(__MINGW32__)
+    ev->monotonic = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0;
+#endif
+    err = pthread_cond_init(&ev->cond, &attr);
+    if (err) {
+        error_exit(err, __func__);
+    }
+    pthread_condattr_destroy(&attr);
+    ev->value = init;
+}
+
+void qemu_event_destroy(QemuEvent *ev)
+{
+    pthread_cond_destroy(&ev->cond);
+    pthread_mutex_destroy(&ev->lock);
+}
+
+void qemu_event_set(QemuEvent *ev)
+{
+    pthread_mutex_lock(&ev->lock);
+    ev->value = true;
+    pthread_cond_broadcast(&ev->cond);
+    pthread_mutex_unlock(&ev->lock);
+}
+
+void qemu_event_reset(QemuEvent *ev)
+{
+    pthread_mutex_lock(&ev->lock);
+    ev->value = false;
+    pthread_mutex_unlock(&ev->lock);
+}
+
+bool qemu_event_timedwait(QemuEvent *ev, int64_t timeout_ns)
+{
+    bool set;
+
+    pthread_mutex_lock(&ev->lock);
+    if (!ev->value && timeout_ns > 0) {
+        struct timespec ts;
+#if defined(__APPLE__)
+        // Relative, so wall-clock changes cannot stretch the wait.
+        ts.tv_sec = timeout_ns / 1000000000LL;
+        ts.tv_nsec = timeout_ns % 1000000000LL;
+        pthread_cond_timedwait_relative_np(&ev->cond, &ev->lock, &ts);
+#else
+        clock_gettime(ev->monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+        ts.tv_sec += timeout_ns / 1000000000LL;
+        ts.tv_nsec += timeout_ns % 1000000000LL;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000L;
+        }
+        while (!ev->value) {
+            if (pthread_cond_timedwait(&ev->cond, &ev->lock, &ts) ==
+                ETIMEDOUT) {
+                break;
+            }
+        }
+#endif
+    }
+    set = ev->value;
+    pthread_mutex_unlock(&ev->lock);
+    return set;
 }

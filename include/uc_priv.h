@@ -408,6 +408,9 @@ struct uc_struct {
     uint64_t timeouts[UC_MAX_NESTED_LEVEL];
     volatile bool timed_out_level[UC_MAX_NESTED_LEVEL];
     volatile bool level_done[UC_MAX_NESTED_LEVEL];
+    // Set when the level's invocation finishes, waking its timer early.
+    QemuEvent timer_wake[UC_MAX_NESTED_LEVEL];
+    bool timer_wake_ready[UC_MAX_NESTED_LEVEL];
     struct uc_timer_arg {
         struct uc_struct *uc;
         int level;

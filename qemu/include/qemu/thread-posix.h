@@ -15,4 +15,13 @@ struct QemuEvent {
     bool monotonic; // cond waits against CLOCK_MONOTONIC
 };
 
+struct QemuMutex {
+    pthread_mutex_t lock;
+};
+
+struct QemuCond {
+    pthread_cond_t cond;
+    bool monotonic; // timed waits against CLOCK_MONOTONIC
+};
+
 #endif

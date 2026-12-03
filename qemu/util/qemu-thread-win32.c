@@ -145,6 +145,13 @@ int qemu_thread_create(struct uc_struct *uc, QemuThread *thread, const char *nam
                                       data, 0, &thread->tid);
     if (!hThread) {
         error_exit(GetLastError(), __func__);
+        if (uc->qemu_thread_data == data) {
+            uc->qemu_thread_data = NULL;
+        }
+        if (data->mode != QEMU_THREAD_DETACHED) {
+            DeleteCriticalSection(&data->cs);
+        }
+        g_free(data);
         return -1;
     }
 
@@ -229,4 +236,54 @@ bool qemu_event_timedwait(QemuEvent *ev, int64_t timeout_ns)
         return false;
     }
     return result == WAIT_OBJECT_0;
+}
+
+void qemu_mutex_init(QemuMutex *mutex)
+{
+    InitializeSRWLock(&mutex->lock);
+}
+
+void qemu_mutex_destroy(QemuMutex *mutex)
+{
+    // An SRW lock owns no resources.
+}
+
+void qemu_mutex_lock(QemuMutex *mutex)
+{
+    AcquireSRWLockExclusive(&mutex->lock);
+}
+
+void qemu_mutex_unlock(QemuMutex *mutex)
+{
+    ReleaseSRWLockExclusive(&mutex->lock);
+}
+
+void qemu_cond_init(QemuCond *cond)
+{
+    InitializeConditionVariable(&cond->var);
+}
+
+void qemu_cond_destroy(QemuCond *cond)
+{
+    // A condition variable owns no resources.
+}
+
+void qemu_cond_signal(QemuCond *cond)
+{
+    WakeConditionVariable(&cond->var);
+}
+
+void qemu_cond_timedwait(QemuCond *cond, QemuMutex *mutex, int64_t timeout_ns)
+{
+    DWORD ms = INFINITE;
+
+    if (timeout_ns >= 0) {
+        // Round up so a positive timeout never becomes a non-blocking poll;
+        // dividing first cannot overflow near INT64_MAX.
+        int64_t rounded =
+            timeout_ns / 1000000 + (timeout_ns % 1000000 != 0);
+        ms = rounded >= INFINITE ? INFINITE - 1 : (DWORD)rounded;
+    }
+    // A timeout or spurious wake-up just returns: callers re-check.
+    SleepConditionVariableSRW(&cond->var, &mutex->lock, ms, 0);
 }

@@ -404,17 +404,23 @@ struct uc_struct {
                          // out, that can retrieve via uc_query(UC_QUERY_TIMEOUT)
     uint64_t timeout;    // most recently armed timeout of uc_emu_start()
     // Per-invocation timeout state, indexed by nested level.
-    QemuThread timers[UC_MAX_NESTED_LEVEL];
-    uint64_t timeouts[UC_MAX_NESTED_LEVEL];
     volatile bool timed_out_level[UC_MAX_NESTED_LEVEL];
-    volatile bool level_done[UC_MAX_NESTED_LEVEL];
-    // Set when the level's invocation finishes, waking its timer early.
-    QemuEvent timer_wake[UC_MAX_NESTED_LEVEL];
-    bool timer_wake_ready[UC_MAX_NESTED_LEVEL];
-    struct uc_timer_arg {
+    // A persistent timeout thread per nested level, created by the first
+    // timed uc_emu_start at that level and joined by uc_close. The fields
+    // below its lock are only accessed with that lock held.
+    struct uc_level_timer {
         struct uc_struct *uc;
         int level;
-    } timer_args[UC_MAX_NESTED_LEVEL];
+        bool created;
+        QemuThread thread;
+        QemuMutex lock;
+        QemuCond cond;
+        bool shutdown;
+        bool armed;
+        uint64_t generation; // advanced by every arm and disarm
+        int64_t deadline;    // get_clock() time at which the armed run times out
+        int64_t wake_at;     // when the thread next re-checks; INT64_MAX: never
+    } timers[UC_MAX_NESTED_LEVEL];
 
     // An exit change is served at the next instruction boundary, before any
     // hook of that instruction runs.

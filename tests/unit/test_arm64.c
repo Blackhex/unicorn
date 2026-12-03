@@ -1438,6 +1438,249 @@ static void test_arm64_unbounded_timeout_run_finishes(void)
     OK(uc_close(uc));
 }
 
+// Extra wall time allowed for 2,000 short timed runs over 2,000 interleaved
+// untimed ones. At the base revision (a timer thread created and joined per
+// run) the extra time measured 117-142 ms on Release and 109-148 ms on Debug;
+// with a persistent timer it measured -0.7 to +0.5 ms.
+#define TEST_ARM64_TIMED_RUNS_EXTRA_US 20000
+
+static uint64_t test_arm64_now_us(void)
+{
+#if defined(_WIN32)
+    LARGE_INTEGER now, frequency;
+
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return (uint64_t)(now.QuadPart / frequency.QuadPart) * 1000000 +
+           (uint64_t)(now.QuadPart % frequency.QuadPart) * 1000000 /
+               (uint64_t)frequency.QuadPart;
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000 + (uint64_t)now.tv_nsec / 1000;
+#endif
+}
+
+static uint64_t test_arm64_time_short_run_us(uc_engine *uc, uint64_t timeout,
+                                             size_t *timed_out_runs)
+{
+    uint64_t started = test_arm64_now_us();
+    uint64_t elapsed;
+
+    OK(uc_emu_start(uc, code_start, code_start + 8, timeout, 2));
+    elapsed = test_arm64_now_us() - started;
+    *timed_out_runs += test_arm64_query_timed_out(uc);
+    return elapsed;
+}
+
+static void test_arm64_many_timed_runs_reuse_timer(void)
+{
+    uc_engine *uc;
+    uint64_t x0 = 0;
+    uint64_t untimed_us = 0, timed_us = 0;
+    size_t timed_out_runs = 0;
+    const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+    // Translate the code and install the count hook before measuring.
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 2));
+    // Interleaved untimed runs measure this host and build under the same
+    // conditions as the timed ones.
+    for (int run = 0; run < 2000; run++) {
+        untimed_us += test_arm64_time_short_run_us(uc, 0, &timed_out_runs);
+        timed_us +=
+            test_arm64_time_short_run_us(uc, 1000000, &timed_out_runs);
+    }
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(x0 == 8002);
+    TEST_MSG("x0 %" PRIu64, x0);
+    TEST_CHECK(timed_out_runs == 0);
+    // A timer thread created and joined per run costs 50-70 us on Windows.
+    TEST_CHECK(timed_us < untimed_us + TEST_ARM64_TIMED_RUNS_EXTRA_US);
+    TEST_MSG("2000 runs took %" PRIu64 " us timed, %" PRIu64
+             " us untimed (allowed extra %d us)",
+             timed_us, untimed_us, TEST_ARM64_TIMED_RUNS_EXTRA_US);
+    OK(uc_close(uc));
+}
+
+// add x1, x1, #1
+#define TEST_ARM64_ADD_X1_1 "\x21\x04\x00\x91"
+
+static void test_arm64_disarmed_timer_never_fires_late(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    uint64_t x0 = 0, x1 = 0, pc = 0;
+    bool sleep_armed = false;
+    const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1;
+    const char slow[] =
+        TEST_ARM64_ADD_X1_1 TEST_ARM64_ADD_X1_1 TEST_ARM64_ADD_X1_1;
+    const uint64_t slow_start = code_start + 0x300;
+    const uint64_t slow_end = slow_start + sizeof(slow) - 1;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_mem_write(uc, slow_start, slow, sizeof(slow) - 1));
+    // The first slow instruction sleeps 300 ms, outliving the 50 ms
+    // deadline that the previous, promptly finished run armed.
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_arm64_sleep_once_hook,
+                   &sleep_armed, slow_start, slow_start));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+    for (int round = 0; round < 2; round++) {
+        for (int follow_up_timeout = 0; follow_up_timeout < 2;
+             follow_up_timeout++) {
+            OK(uc_emu_start(uc, code_start, code_start + 8, 50000, 2));
+            TEST_CHECK(test_arm64_query_timed_out(uc) == 0);
+
+            x1 = 0;
+            OK(uc_reg_write(uc, UC_ARM64_REG_X1, &x1));
+            sleep_armed = true;
+            // Untimed, then with a 2 s timeout of its own.
+            OK(uc_emu_start(uc, slow_start, slow_end,
+                            follow_up_timeout ? 2000000 : 0, 0));
+            OK(uc_reg_read(uc, UC_ARM64_REG_X1, &x1));
+            OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+            TEST_CHECK_(!sleep_armed, "round %d/%d slept", round,
+                        follow_up_timeout);
+            TEST_CHECK_(test_arm64_query_timed_out(uc) == 0,
+                        "round %d/%d reports no timeout", round,
+                        follow_up_timeout);
+            TEST_CHECK_(x1 == 3 && pc == slow_end,
+                        "round %d/%d ran to the end: x1 %" PRIu64
+                        ", pc 0x%" PRIx64,
+                        round, follow_up_timeout, x1, pc);
+        }
+    }
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(x0 == 8);
+    TEST_MSG("x0 %" PRIu64, x0);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_close(uc));
+}
+
+#if defined(_WIN32)
+#include <tlhelp32.h>
+#elif defined(__linux__)
+#include <dirent.h>
+
+static size_t test_arm64_count_dir_entries(const char *path)
+{
+    DIR *dir = opendir(path);
+    struct dirent *entry;
+    size_t count = 0;
+
+    if (dir == NULL) {
+        return 0;
+    }
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] != '.') {
+            count++;
+        }
+    }
+    closedir(dir);
+    return count;
+}
+#endif
+
+static size_t test_arm64_process_thread_count(void)
+{
+#if defined(_WIN32)
+    THREADENTRY32 entry;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    DWORD pid = GetCurrentProcessId();
+    size_t count = 0;
+
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    entry.dwSize = sizeof(entry);
+    if (Thread32First(snapshot, &entry)) {
+        do {
+            if (entry.th32OwnerProcessID == pid) {
+                count++;
+            }
+            entry.dwSize = sizeof(entry);
+        } while (Thread32Next(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return count;
+#elif defined(__linux__)
+    return test_arm64_count_dir_entries("/proc/self/task");
+#else
+    return 0;
+#endif
+}
+
+static size_t test_arm64_process_handle_count(void)
+{
+#if defined(_WIN32)
+    DWORD count = 0;
+
+    GetProcessHandleCount(GetCurrentProcess(), &count);
+    return count;
+#elif defined(__linux__)
+    return test_arm64_count_dir_entries("/proc/self/fd");
+#else
+    return 0;
+#endif
+}
+
+static void test_arm64_nested_timed_child_hook(uc_engine *uc, uint64_t address,
+                                               uint32_t size, void *data)
+{
+    // A timed child gives the engine a second level's timer.
+    TEST_CHECK(uc_emu_start(uc, code_start + 0x100, code_start + 0x104,
+                            1000000, 1) == UC_ERR_OK);
+}
+
+static void test_arm64_timed_engine_cycle(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    uint64_t x0 = 0, x5 = 0;
+    const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1;
+    // add x5, x5, #1
+    const char child[] = "\xa5\x04\x00\x91";
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_mem_write(uc, code_start + 0x100, child, sizeof(child) - 1));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_arm64_nested_timed_child_hook,
+                   NULL, code_start + 4, code_start + 4));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_emu_start(uc, code_start, code_start + 8, 1000000, 2));
+    OK(uc_emu_start(uc, code_start, code_start + 8, 1000000, 2));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X5, &x5));
+    TEST_CHECK(x0 == 4 && x5 == 2);
+    TEST_MSG("x0 %" PRIu64 ", x5 %" PRIu64, x0, x5);
+    TEST_CHECK(test_arm64_query_timed_out(uc) == 0);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_close(uc));
+}
+
+static void test_arm64_timed_engine_cycles_release_threads(void)
+{
+    size_t threads_before, handles_before, threads_after, handles_after;
+
+    // Warm up lazily created process-wide state first.
+    test_arm64_timed_engine_cycle();
+    threads_before = test_arm64_process_thread_count();
+    handles_before = test_arm64_process_handle_count();
+    for (int cycle = 0; cycle < 100; cycle++) {
+        test_arm64_timed_engine_cycle();
+    }
+    threads_after = test_arm64_process_thread_count();
+    handles_after = test_arm64_process_handle_count();
+    // Each cycle uses two timer levels; a leak of either grows by >= 100.
+    TEST_CHECK(threads_after <= threads_before + 8);
+    TEST_MSG("threads %zu -> %zu", threads_before, threads_after);
+    TEST_CHECK(handles_after <= handles_before + 32);
+    TEST_MSG("handles %zu -> %zu", handles_before, handles_after);
+}
+
 static void test_arm64_count_tb_generated(uc_engine *uc, uc_tb *cur,
                                           uc_tb *prev, void *data)
 {
@@ -2604,6 +2847,12 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
               test_arm64_prompt_finish_keeps_next_timeout},
              {"test_arm64_unbounded_timeout_run_finishes",
               test_arm64_unbounded_timeout_run_finishes},
+             {"test_arm64_many_timed_runs_reuse_timer",
+              test_arm64_many_timed_runs_reuse_timer},
+             {"test_arm64_disarmed_timer_never_fires_late",
+              test_arm64_disarmed_timer_never_fires_late},
+             {"test_arm64_timed_engine_cycles_release_threads",
+              test_arm64_timed_engine_cycles_release_threads},
              {"test_arm64_count_bound_reuses_translations",
               test_arm64_count_bound_reuses_translations},
              {"test_arm64_combined_hook_skips_stale_exit_block",

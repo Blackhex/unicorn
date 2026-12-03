@@ -160,3 +160,101 @@ bool qemu_event_timedwait(QemuEvent *ev, int64_t timeout_ns)
     pthread_mutex_unlock(&ev->lock);
     return set;
 }
+
+void qemu_mutex_init(QemuMutex *mutex)
+{
+    int err = pthread_mutex_init(&mutex->lock, NULL);
+    if (err) {
+        error_exit(err, __func__);
+    }
+}
+
+void qemu_mutex_destroy(QemuMutex *mutex)
+{
+    pthread_mutex_destroy(&mutex->lock);
+}
+
+void qemu_mutex_lock(QemuMutex *mutex)
+{
+    int err = pthread_mutex_lock(&mutex->lock);
+    if (err) {
+        error_exit(err, __func__);
+    }
+}
+
+void qemu_mutex_unlock(QemuMutex *mutex)
+{
+    int err = pthread_mutex_unlock(&mutex->lock);
+    if (err) {
+        error_exit(err, __func__);
+    }
+}
+
+void qemu_cond_init(QemuCond *cond)
+{
+    pthread_condattr_t attr;
+    int err;
+
+    err = pthread_condattr_init(&attr);
+    if (err) {
+        error_exit(err, __func__);
+    }
+    cond->monotonic = false;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__) && !defined(__MINGW32__)
+    cond->monotonic = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0;
+#endif
+    err = pthread_cond_init(&cond->cond, &attr);
+    if (err) {
+        error_exit(err, __func__);
+    }
+    pthread_condattr_destroy(&attr);
+}
+
+void qemu_cond_destroy(QemuCond *cond)
+{
+    pthread_cond_destroy(&cond->cond);
+}
+
+void qemu_cond_signal(QemuCond *cond)
+{
+    pthread_cond_signal(&cond->cond);
+}
+
+// Longest single timed wait; callers re-check their deadline, and this keeps
+// the absolute time well inside a 32-bit time_t.
+#define QEMU_COND_MAX_WAIT_SEC (24 * 60 * 60)
+
+void qemu_cond_timedwait(QemuCond *cond, QemuMutex *mutex, int64_t timeout_ns)
+{
+    struct timespec ts;
+    int64_t sec;
+
+    if (timeout_ns < 0) {
+        pthread_cond_wait(&cond->cond, &mutex->lock);
+        return;
+    }
+    if (timeout_ns == 0) {
+        return;
+    }
+    sec = timeout_ns / 1000000000LL;
+    if (sec >= QEMU_COND_MAX_WAIT_SEC) {
+        sec = QEMU_COND_MAX_WAIT_SEC;
+        timeout_ns = 0;
+    }
+#if defined(__APPLE__)
+    // Relative, so wall-clock changes cannot stretch the wait.
+    ts.tv_sec = sec;
+    ts.tv_nsec = timeout_ns % 1000000000LL;
+    pthread_cond_timedwait_relative_np(&cond->cond, &mutex->lock, &ts);
+#else
+    clock_gettime(cond->monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+    ts.tv_sec += sec;
+    ts.tv_nsec += timeout_ns % 1000000000LL;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    // A timeout or spurious wake-up just returns: callers re-check.
+    pthread_cond_timedwait(&cond->cond, &mutex->lock, &ts);
+#endif
+}

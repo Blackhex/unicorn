@@ -7,6 +7,8 @@
 struct uc_struct;
 typedef struct QemuThread QemuThread;
 typedef struct QemuEvent QemuEvent;
+typedef struct QemuMutex QemuMutex;
+typedef struct QemuCond QemuCond;
 
 #if defined(_WIN32) && !defined(__MINGW32__)
 #include "qemu/thread-win32.h"
@@ -35,5 +37,20 @@ void qemu_event_destroy(QemuEvent *ev);
 void qemu_event_set(QemuEvent *ev);
 void qemu_event_reset(QemuEvent *ev);
 bool qemu_event_timedwait(QemuEvent *ev, int64_t timeout_ns);
+
+/*
+ * A mutex and a condition variable. qemu_cond_timedwait must be called with
+ * @mutex held; it releases the mutex while waiting and holds it again on
+ * return. A negative timeout waits until signalled. The wait may end early
+ * or spuriously, so callers re-check their own state and deadline.
+ */
+void qemu_mutex_init(QemuMutex *mutex);
+void qemu_mutex_destroy(QemuMutex *mutex);
+void qemu_mutex_lock(QemuMutex *mutex);
+void qemu_mutex_unlock(QemuMutex *mutex);
+void qemu_cond_init(QemuCond *cond);
+void qemu_cond_destroy(QemuCond *cond);
+void qemu_cond_signal(QemuCond *cond);
+void qemu_cond_timedwait(QemuCond *cond, QemuMutex *mutex, int64_t timeout_ns);
 
 #endif

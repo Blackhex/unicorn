@@ -3158,6 +3158,64 @@ static void test_arm64_nested_deleted_hooks_outlive_outer_run(void)
 // b #0x38: from code_start + 8 to code_start + 0x40
 #define TEST_ARM64_B_FORWARD_0X38 "\x0e\x00\x00\x14"
 #define TEST_ARM64_STALE_TAIL (code_start + 0x40)
+#define TEST_ARM64_STALE_DELETED_TOKEN 1
+#define TEST_ARM64_STALE_LIVE_TOKEN 2
+#define TEST_ARM64_STALE_DECOY_TOKEN 100
+
+// Which hooks ran, in order. Each hook's user_data carries its own token.
+struct test_arm64_token_log {
+    int tokens[8];
+    size_t count;
+};
+
+struct test_arm64_token_hook {
+    struct test_arm64_token_log *log;
+    int token;
+};
+
+static void test_arm64_token_record(void *user_data)
+{
+    struct test_arm64_token_hook *hook = user_data;
+
+    if (hook->log->count < 8) {
+        hook->log->tokens[hook->log->count] = hook->token;
+    }
+    hook->log->count++;
+}
+
+static void test_arm64_token_code_cb(uc_engine *uc, uint64_t address,
+                                     uint32_t size, void *user_data)
+{
+    test_arm64_token_record(user_data);
+}
+
+static uint32_t test_arm64_token_mrs_cb(uc_engine *uc, uc_arm64_reg reg,
+                                        const uc_arm64_cp_reg *cp_reg,
+                                        void *user_data)
+{
+    uint64_t value =
+        0x1000 + (uint64_t)((struct test_arm64_token_hook *)user_data)->token;
+
+    test_arm64_token_record(user_data);
+    TEST_CHECK(uc_reg_write(uc, reg, &value) == UC_ERR_OK);
+    // Skip the instruction.
+    return 1;
+}
+
+// The stale-translation tests delete a hook that the translated block at
+// code_start embeds while no emulation runs, then run the block again:
+// - The live replacement covers the same instruction. It is added before the
+//   deletion, so it cannot occupy the deleted hook's memory, and only a new
+//   translation can call it.
+// - Decoys added after the deletion may take that memory; their range is
+//   never executed.
+// So the old translation can call the freed hook or a decoy, never the live
+// replacement: the only correct log is the live token, once.
+static bool test_arm64_token_log_is(const struct test_arm64_token_log *log,
+                                    int token)
+{
+    return log->count == 1 && log->tokens[0] == token;
+}
 
 static void test_arm64_freed_inline_hook_leaves_no_stale_translation(void)
 {
@@ -3167,8 +3225,12 @@ static void test_arm64_freed_inline_hook_leaves_no_stale_translation(void)
     const char code[] =
         TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1 TEST_ARM64_B_FORWARD_0X38;
     const char tail[] = TEST_ARM64_ADD_X0_1;
-    uc_hook hook, replacements[TEST_ARM64_STALE_REPLACEMENTS];
-    size_t hook_calls = 0, replacement_calls = 0;
+    struct test_arm64_token_log log = {{0}, 0};
+    struct test_arm64_token_hook deleted = {&log,
+                                            TEST_ARM64_STALE_DELETED_TOKEN};
+    struct test_arm64_token_hook live = {&log, TEST_ARM64_STALE_LIVE_TOKEN};
+    struct test_arm64_token_hook decoys[TEST_ARM64_STALE_REPLACEMENTS];
+    uc_hook hook, live_hook, replacements[TEST_ARM64_STALE_REPLACEMENTS];
     uint64_t x0 = 0;
 
     uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
@@ -3176,29 +3238,90 @@ static void test_arm64_freed_inline_hook_leaves_no_stale_translation(void)
     OK(uc_mem_write(uc, TEST_ARM64_STALE_TAIL, tail, sizeof(tail) - 1));
     // The only code hook, inlined into the block at code_start. Its range
     // excludes the block start, so deleting it does not invalidate the block.
-    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_arm64_suspended_code_hook_cb,
-                   &hook_calls, code_start + 4, code_start + 4));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_arm64_token_code_cb,
+                   &deleted, code_start + 4, code_start + 4));
     OK(uc_emu_start(uc, code_start, TEST_ARM64_STALE_TAIL + 4, 0, 0));
-    TEST_CHECK(hook_calls == 1);
-    OK(uc_hook_del(uc, hook));
+    TEST_CHECK(test_arm64_token_log_is(&log, TEST_ARM64_STALE_DELETED_TOKEN));
 
-    // New hooks may take the freed hook's memory. Their range is never
-    // executed, so a call can only come from the old translation.
+    OK(uc_hook_add(uc, &live_hook, UC_HOOK_CODE, test_arm64_token_code_cb,
+                   &live, code_start + 4, code_start + 4));
+    OK(uc_hook_del(uc, hook));
     for (int i = 0; i < TEST_ARM64_STALE_REPLACEMENTS; i++) {
+        decoys[i].log = &log;
+        decoys[i].token = TEST_ARM64_STALE_DECOY_TOKEN + i;
         OK(uc_hook_add(uc, &replacements[i], UC_HOOK_CODE,
-                       test_arm64_suspended_code_hook_cb, &replacement_calls,
+                       test_arm64_token_code_cb, &decoys[i],
                        TEST_ARM64_NESTED_DELETE_UNUSED,
                        TEST_ARM64_NESTED_DELETE_UNUSED));
     }
+    log.count = 0;
     OK(uc_emu_start(uc, code_start, TEST_ARM64_STALE_TAIL + 4, 0, 0));
     OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
-    TEST_CHECK(hook_calls == 1 && replacement_calls == 0 && x0 == 6);
-    TEST_MSG("hook %zu, replacements %zu, x0 %" PRIu64, hook_calls,
-             replacement_calls, x0);
+    TEST_CHECK(test_arm64_token_log_is(&log, TEST_ARM64_STALE_LIVE_TOKEN) &&
+               x0 == 6);
+    TEST_MSG("calls %zu, first token %d, x0 %" PRIu64, log.count,
+             log.count != 0 ? log.tokens[0] : 0, x0);
 
     for (int i = 0; i < TEST_ARM64_STALE_REPLACEMENTS; i++) {
         OK(uc_hook_del(uc, replacements[i]));
     }
+    OK(uc_hook_del(uc, live_hook));
+    OK(uc_close(uc));
+}
+
+static void test_arm64_freed_mrs_hook_leaves_no_stale_translation(void)
+{
+    uc_engine *uc;
+    const char code[] = TEST_ARM64_NOP
+        "\x62\xd0\x3b\xd5" // mrs x2, tpidrro_el0
+        TEST_ARM64_B_FORWARD_0X38;
+    const char tail[] = TEST_ARM64_NOP;
+    struct test_arm64_token_log log = {{0}, 0};
+    struct test_arm64_token_hook deleted = {&log,
+                                            TEST_ARM64_STALE_DELETED_TOKEN};
+    struct test_arm64_token_hook live = {&log, TEST_ARM64_STALE_LIVE_TOKEN};
+    struct test_arm64_token_hook decoys[TEST_ARM64_STALE_REPLACEMENTS];
+    uc_hook hook, live_hook, replacements[TEST_ARM64_STALE_REPLACEMENTS];
+    uint64_t x2 = 0;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_mem_write(uc, TEST_ARM64_STALE_TAIL, tail, sizeof(tail) - 1));
+    // The block at code_start embeds this hook's address for the MRS at +4.
+    // Instruction hooks record no regions, so deleting it invalidates no
+    // block.
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INSN, test_arm64_token_mrs_cb, &deleted,
+                   code_start + 4, code_start + 4, UC_ARM64_INS_MRS));
+    OK(uc_emu_start(uc, code_start, TEST_ARM64_STALE_TAIL + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X2, &x2));
+    TEST_CHECK(test_arm64_token_log_is(&log, TEST_ARM64_STALE_DELETED_TOKEN) &&
+               x2 == 0x1000 + TEST_ARM64_STALE_DELETED_TOKEN);
+
+    OK(uc_hook_add(uc, &live_hook, UC_HOOK_INSN, test_arm64_token_mrs_cb,
+                   &live, code_start + 4, code_start + 4, UC_ARM64_INS_MRS));
+    OK(uc_hook_del(uc, hook));
+    for (int i = 0; i < TEST_ARM64_STALE_REPLACEMENTS; i++) {
+        decoys[i].log = &log;
+        decoys[i].token = TEST_ARM64_STALE_DECOY_TOKEN + i;
+        OK(uc_hook_add(uc, &replacements[i], UC_HOOK_INSN,
+                       test_arm64_token_mrs_cb, &decoys[i],
+                       TEST_ARM64_NESTED_DELETE_UNUSED,
+                       TEST_ARM64_NESTED_DELETE_UNUSED, UC_ARM64_INS_MRS));
+    }
+    log.count = 0;
+    x2 = 0;
+    OK(uc_reg_write(uc, UC_ARM64_REG_X2, &x2));
+    OK(uc_emu_start(uc, code_start, TEST_ARM64_STALE_TAIL + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X2, &x2));
+    TEST_CHECK(test_arm64_token_log_is(&log, TEST_ARM64_STALE_LIVE_TOKEN) &&
+               x2 == 0x1000 + TEST_ARM64_STALE_LIVE_TOKEN);
+    TEST_MSG("calls %zu, first token %d, x2 0x%" PRIx64, log.count,
+             log.count != 0 ? log.tokens[0] : 0, x2);
+
+    for (int i = 0; i < TEST_ARM64_STALE_REPLACEMENTS; i++) {
+        OK(uc_hook_del(uc, replacements[i]));
+    }
+    OK(uc_hook_del(uc, live_hook));
     OK(uc_close(uc));
 }
 
@@ -3326,4 +3449,6 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
               test_arm64_nested_deleted_hooks_outlive_outer_run},
              {"test_arm64_freed_inline_hook_leaves_no_stale_translation",
               test_arm64_freed_inline_hook_leaves_no_stale_translation},
+             {"test_arm64_freed_mrs_hook_leaves_no_stale_translation",
+              test_arm64_freed_mrs_hook_leaves_no_stale_translation},
              {NULL, NULL}};

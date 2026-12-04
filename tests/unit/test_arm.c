@@ -1,4 +1,5 @@
 #include "unicorn_test.h"
+#include <inttypes.h>
 
 const uint64_t code_start = 0x1000;
 const uint64_t code_len = 0x4000;
@@ -933,6 +934,98 @@ static void test_arm_thumb_tcg_opcode_cmn(void)
     OK(uc_close(uc));
 }
 
+#define TEST_ARM_STALE_TAIL (code_start + 0x40)
+#define TEST_ARM_STALE_UNUSED (code_start + 0x800)
+#define TEST_ARM_STALE_DECOYS 64
+
+struct test_arm_cmp_log {
+    int tokens[8];
+    size_t count;
+    uint64_t v0, v1;
+};
+
+struct test_arm_cmp_hook {
+    struct test_arm_cmp_log *log;
+    int token;
+};
+
+static void test_arm_token_cmp_cb(uc_engine *uc, uint64_t address,
+                                  uint64_t arg1, uint64_t arg2, uint32_t size,
+                                  void *user_data)
+{
+    struct test_arm_cmp_hook *hook = user_data;
+
+    if (hook->log->count < 8) {
+        hook->log->tokens[hook->log->count] = hook->token;
+    }
+    hook->log->count++;
+    hook->log->v0 = arg1;
+    hook->log->v1 = arg2;
+}
+
+// A compare hook deleted while no emulation runs must not be reached through
+// the block that embeds its address. The live replacement covers the same
+// compare and is added before the deletion, so it cannot occupy the deleted
+// hook's memory and only a new translation can call it. Decoys added after
+// the deletion may take that memory; their DIRECT flag is never instrumented
+// on ARM. The only correct log is the live token, once.
+static void test_arm_freed_tcg_opcode_hook_leaves_no_stale_translation(void)
+{
+    uc_engine *uc;
+    const char code[] = "\x05\x00\xa0\xe3"  // mov r0, #5
+                        "\x03\x10\xa0\xe3"  // mov r1, #3
+                        "\x01\x00\x50\xe1"  // cmp r0, r1
+                        "\x0b\x00\x00\xea"; // b code_start + 0x40
+    // A separate block ends at the exit; a run invalidates the block ending
+    // at its exit, not the hooked one.
+    const char tail[] = "\x01\x20\xa0\xe3"; // mov r2, #1
+    struct test_arm_cmp_log log = {{0}, 0, 0, 0};
+    struct test_arm_cmp_hook deleted = {&log, 1};
+    struct test_arm_cmp_hook live = {&log, 2};
+    struct test_arm_cmp_hook decoys[TEST_ARM_STALE_DECOYS];
+    uc_hook hook, live_hook, decoy_hooks[TEST_ARM_STALE_DECOYS];
+
+    uc_common_setup(&uc, UC_ARCH_ARM, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM_CORTEX_A15);
+    OK(uc_mem_write(uc, TEST_ARM_STALE_TAIL, tail, sizeof(tail) - 1));
+    // Opcode hooks record no regions, so deleting it invalidates no block.
+    OK(uc_hook_add(uc, &hook, UC_HOOK_TCG_OPCODE, test_arm_token_cmp_cb,
+                   &deleted, code_start + 8, code_start + 8, UC_TCG_OP_SUB,
+                   UC_TCG_OP_FLAG_CMP));
+    OK(uc_emu_start(uc, code_start, TEST_ARM_STALE_TAIL + 4, 0, 0));
+    TEST_CHECK(log.count == 1 && log.tokens[0] == 1 && log.v0 == 5 &&
+               log.v1 == 3);
+    TEST_MSG("first run: calls %zu, token %d, args %" PRIu64 "/%" PRIu64,
+             log.count, log.tokens[0], log.v0, log.v1);
+
+    OK(uc_hook_add(uc, &live_hook, UC_HOOK_TCG_OPCODE, test_arm_token_cmp_cb,
+                   &live, code_start + 8, code_start + 8, UC_TCG_OP_SUB,
+                   UC_TCG_OP_FLAG_CMP));
+    OK(uc_hook_del(uc, hook));
+    for (int i = 0; i < TEST_ARM_STALE_DECOYS; i++) {
+        decoys[i].log = &log;
+        decoys[i].token = 100 + i;
+        OK(uc_hook_add(uc, &decoy_hooks[i], UC_HOOK_TCG_OPCODE,
+                       test_arm_token_cmp_cb, &decoys[i],
+                       TEST_ARM_STALE_UNUSED, TEST_ARM_STALE_UNUSED,
+                       UC_TCG_OP_SUB, UC_TCG_OP_FLAG_DIRECT));
+    }
+    log.count = 0;
+    log.v0 = log.v1 = 0;
+    OK(uc_emu_start(uc, code_start, TEST_ARM_STALE_TAIL + 4, 0, 0));
+    TEST_CHECK(log.count == 1 && log.tokens[0] == 2 && log.v0 == 5 &&
+               log.v1 == 3);
+    TEST_MSG("second run: calls %zu, first token %d, args %" PRIu64
+             "/%" PRIu64,
+             log.count, log.count != 0 ? log.tokens[0] : 0, log.v0, log.v1);
+
+    for (int i = 0; i < TEST_ARM_STALE_DECOYS; i++) {
+        OK(uc_hook_del(uc, decoy_hooks[i]));
+    }
+    OK(uc_hook_del(uc, live_hook));
+    OK(uc_close(uc));
+}
+
 static void test_arm_cp15_c1_c0_2(void)
 {
     uc_engine *uc;
@@ -1133,4 +1226,6 @@ TEST_LIST = {{"test_arm_nop", test_arm_nop},
              {"test_arm_cp15_c1_c0_2", test_arm_cp15_c1_c0_2},
              {"test_arm_v7_lpae", test_arm_v7_lpae},
              {"test_arm_svc_hvc_syndrome", test_arm_svc_hvc_syndrome},
+             {"test_arm_freed_tcg_opcode_hook_leaves_no_stale_translation",
+              test_arm_freed_tcg_opcode_hook_leaves_no_stale_translation},
              {NULL, NULL}};

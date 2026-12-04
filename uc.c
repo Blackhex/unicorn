@@ -38,7 +38,12 @@ static uc_err uc_restore_latest_snapshot(uc_engine *uc);
 static uc_err uc_init_engine(struct uc_struct *uc);
 static void shutdown_emu_timers(uc_engine *uc);
 
-static volatile long next_hook_handle;
+// 64 bits everywhere: a 32-bit long would wrap after 2^32 hooks.
+#if defined(_MSC_VER)
+static volatile LONG64 next_hook_handle;
+#else
+static volatile int64_t next_hook_handle;
+#endif
 static volatile long engine_lifetime_lock;
 
 struct engine_lifetime {
@@ -182,9 +187,24 @@ static void hook_state_unlock(uc_engine *uc)
 #endif
 }
 
-static uc_hook allocate_hook_handle(void)
+// Registers @hook under a handle that is not 0 and not used by a live hook
+// of @uc, so a handle never silently replaces another. uc_hook is 32 bits on
+// 32-bit hosts, where the counter's values do wrap.
+static void hook_register_locked(uc_engine *uc, struct hook *hook)
 {
-    return (uc_hook)(unsigned long)atomic_inc_fetch(&next_hook_handle);
+    uc_hook handle;
+
+    do {
+#if defined(_MSC_VER)
+        handle = (uc_hook)InterlockedIncrement64(&next_hook_handle);
+#else
+        handle = (uc_hook)__sync_add_and_fetch(&next_hook_handle, 1);
+#endif
+    } while (handle == 0 ||
+             g_hash_table_lookup(uc->hook_handles,
+                                 (gconstpointer)(uintptr_t)handle) != NULL);
+    hook->handle = handle;
+    g_hash_table_insert(uc->hook_handles, (gpointer)(uintptr_t)handle, hook);
 }
 
 static struct hook *hook_find_locked(uc_engine *uc, uc_hook handle)
@@ -2481,7 +2501,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
 
     hook->begin = begin;
     hook->end = end;
-    hook->handle = allocate_hook_handle();
+    hook->handle = 0; // assigned by hook_register_locked
     hook->owner = uc;
     hook->type = type;
     hook->callback = callback;
@@ -2492,7 +2512,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     hook->to_delete = false;
     hook->hooked_regions = g_hash_table_new_full(
         hooked_regions_hash, hooked_regions_equal, g_free, NULL);
-    *hh = hook->handle;
+    *hh = 0;
 
     // UC_HOOK_INSN has an extra argument for instruction ID
     if (type & UC_HOOK_INSN) {
@@ -2528,8 +2548,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         }
 
         uc->hooks_count[UC_HOOK_INSN_IDX]++;
-        g_hash_table_insert(uc->hook_handles,
-                            (gpointer)(uintptr_t)hook->handle, hook);
+        hook_register_locked(uc, hook);
+        *hh = hook->handle;
         hook_state_unlock(uc);
         restore_jit_state(uc);
         return UC_ERR_OK;
@@ -2569,8 +2589,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         }
 
         uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX]++;
-        g_hash_table_insert(uc->hook_handles,
-                            (gpointer)(uintptr_t)hook->handle, hook);
+        hook_register_locked(uc, hook);
+        *hh = hook->handle;
         hook_state_unlock(uc);
         restore_jit_state(uc);
         return UC_ERR_OK;
@@ -2607,8 +2627,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     if (hook->refs == 0) {
         free(hook);
     } else {
-        g_hash_table_insert(uc->hook_handles,
-                            (gpointer)(uintptr_t)hook->handle, hook);
+        hook_register_locked(uc, hook);
+        *hh = hook->handle;
     }
     hook_state_unlock(uc);
 

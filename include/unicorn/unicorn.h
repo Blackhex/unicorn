@@ -1102,6 +1102,11 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
  This API removes the hook callback registered by uc_hook_add().
  NOTE: this should be called only when you no longer want to trace.
  After this, @hh is invalid, and no longer usable.
+ A deleted handle is never reused: uc_hook_suspend(), uc_hook_resume() and
+ uc_hook_is_suspended() reject it with UC_ERR_HOOK, and deleting it again
+ does nothing. The hook is freed when no emulation or hook callback is
+ running: at once, or when the outermost uc_emu_start() returns. If
+ translated code still refers to it, the translation cache is flushed first.
 
  @uc: handle returned by uc_open()
  @hh: handle returned by uc_hook_add()

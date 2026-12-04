@@ -171,6 +171,11 @@ struct hook {
     bool suspended;
     bool to_delete; // set to true when the hook is deleted by the user. The
                     // destruction of the hook is delayed.
+    // Generated code holds this hook's address (inline code/block, opcode
+    // and system-instruction hooks); tb_embed_flushes is uc->tb_flushes at
+    // the latest such translation. A later TB flush drops every reference.
+    bool tb_embedded;
+    unsigned int tb_embed_flushes;
     uint64_t begin, end; // only trigger if PC or memory access is in this
                          // address (depends on hook type)
     void *callback;      // a uc_cb_* type
@@ -379,12 +384,16 @@ struct uc_struct {
 
     // linked lists containing hooks per type
     struct list hook[UC_HOOK_MAX];
+    // Deleted hooks, still linked in hook[] (marked to_delete) until no
+    // emulation or hook callback can be using them; then they are freed.
     struct list hooks_to_del;
-    struct list retired_hooks;
+    GHashTable *hook_handles; // live (not deleted) hooks by handle
     int hooks_count[UC_HOOK_MAX];
     volatile long hook_lock;
     unsigned int hook_api_users;
+    unsigned int hook_inflight; // callbacks running, over all hooks
     bool hook_closing;
+    unsigned int tb_flushes; // number of translation cache flushes
 
     // hook to count number of instructions for uc_emu_start()
     uc_hook count_hook;
@@ -533,6 +542,13 @@ struct uc_struct {
             uc_hook_dispatch_release(uc, hook);                                \
         }                                                                      \
     } while (0)
+
+// The translation being generated embeds @hk's address.
+static inline void uc_hook_mark_embedded(struct uc_struct *uc, struct hook *hk)
+{
+    hk->tb_embedded = true;
+    hk->tb_embed_flushes = uc->tb_flushes;
+}
 
 // Metadata stub for the variable-size cpu context used with uc_context_*()
 struct uc_context {

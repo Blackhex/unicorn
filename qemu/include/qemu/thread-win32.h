@@ -9,10 +9,6 @@ struct QemuThread {
     unsigned tid;
 };
 
-struct QemuEvent {
-    HANDLE event;
-};
-
 // Slim reader/writer lock and condition variable: no kernel handle, and
 // initialization cannot fail.
 struct QemuMutex {

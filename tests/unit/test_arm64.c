@@ -2784,6 +2784,424 @@ static void test_arm64_suspended_code_hook_across_tb(void)
     OK(uc_close(uc));
 }
 
+#if defined(_WIN32)
+#include <psapi.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
+// Private (committed) bytes of this process, or 0 if unknown.
+static size_t test_arm64_private_bytes(void)
+{
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX counters;
+
+    memset(&counters, 0, sizeof(counters));
+    counters.cb = sizeof(counters);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(),
+                                 (PROCESS_MEMORY_COUNTERS *)&counters,
+                                 sizeof(counters))) {
+        return 0;
+    }
+    return counters.PrivateUsage;
+#elif defined(__linux__)
+    unsigned long size = 0, resident = 0, shared = 0, text = 0, lib = 0,
+                  data = 0;
+    FILE *statm = fopen("/proc/self/statm", "r");
+
+    if (statm == NULL) {
+        return 0;
+    }
+    if (fscanf(statm, "%lu %lu %lu %lu %lu %lu", &size, &resident, &shared,
+               &text, &lib, &data) != 6) {
+        data = 0;
+    }
+    fclose(statm);
+    return (size_t)data * (size_t)sysconf(_SC_PAGESIZE);
+#else
+    return 0;
+#endif
+}
+
+struct test_arm64_hook_round_state {
+    size_t block_calls;
+    size_t code_calls;
+    size_t deleted_calls;
+};
+
+static void test_arm64_hook_round_block_cb(uc_engine *uc, uint64_t address,
+                                           uint32_t size, void *user_data)
+{
+    ((struct test_arm64_hook_round_state *)user_data)->block_calls++;
+}
+
+static void test_arm64_hook_round_code_cb(uc_engine *uc, uint64_t address,
+                                          uint32_t size, void *user_data)
+{
+    ((struct test_arm64_hook_round_state *)user_data)->code_calls++;
+}
+
+static void test_arm64_hook_round_deleted_code_cb(uc_engine *uc,
+                                                  uint64_t address,
+                                                  uint32_t size,
+                                                  void *user_data)
+{
+    ((struct test_arm64_hook_round_state *)user_data)->deleted_calls++;
+}
+
+static bool test_arm64_hook_round_deleted_mem_cb(uc_engine *uc,
+                                                 uc_mem_type type,
+                                                 uint64_t address, int size,
+                                                 int64_t value,
+                                                 void *user_data)
+{
+    ((struct test_arm64_hook_round_state *)user_data)->deleted_calls++;
+    return true;
+}
+
+#define TEST_ARM64_HOOK_ROUNDS 8
+#define TEST_ARM64_HOOK_ROUND_ITERATIONS 2000
+// Keeping every deleted hook (several hundred bytes each, 16,000 per round)
+// grows private memory by tens of MiB over the rounds; freeing them keeps it
+// flat.
+#define TEST_ARM64_HOOK_ROUNDS_MEMORY_SLACK (4 * 1024 * 1024)
+// Each round does the same work. Retained hooks made the deletion
+// bookkeeping grow with every round (82 ms to 1.2 s by the last round on
+// Release); freed hooks keep the rounds equal, up to host noise.
+#define TEST_ARM64_HOOK_ROUNDS_TIME_FACTOR 3
+#define TEST_ARM64_HOOK_ROUNDS_TIME_SLACK_US 100000
+
+static void test_arm64_hook_add_delete_rounds_stay_bounded(void)
+{
+    uc_engine *uc;
+    const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1;
+    struct test_arm64_hook_round_state state = {0, 0, 0};
+    uint64_t round_us[TEST_ARM64_HOOK_ROUNDS];
+    size_t memory_after_first = 0, memory_after_last = 0;
+    const size_t runs =
+        TEST_ARM64_HOOK_ROUNDS * TEST_ARM64_HOOK_ROUND_ITERATIONS;
+    uint64_t x0 = 0;
+    bool all_ok = true;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    for (int round = 0; round < TEST_ARM64_HOOK_ROUNDS; round++) {
+        uint64_t started = test_arm64_now_us();
+
+        for (int i = 0; i < TEST_ARM64_HOOK_ROUND_ITERATIONS; i++) {
+            uc_hook deleted_code, deleted_mem, live_block, live_code;
+
+            // Two hooks deleted before any translation uses them.
+            all_ok &= uc_hook_add(uc, &deleted_code, UC_HOOK_CODE,
+                                  test_arm64_hook_round_deleted_code_cb,
+                                  &state, 1, 0) == UC_ERR_OK;
+            all_ok &= uc_hook_add(uc, &deleted_mem, UC_HOOK_MEM_READ,
+                                  test_arm64_hook_round_deleted_mem_cb,
+                                  &state, 1, 0) == UC_ERR_OK;
+            all_ok &= uc_hook_del(uc, deleted_code) == UC_ERR_OK;
+            all_ok &= uc_hook_del(uc, deleted_mem) == UC_ERR_OK;
+            // The only block and code hooks: the translation inlines both.
+            all_ok &= uc_hook_add(uc, &live_block, UC_HOOK_BLOCK,
+                                  test_arm64_hook_round_block_cb, &state, 1,
+                                  0) == UC_ERR_OK;
+            all_ok &= uc_hook_add(uc, &live_code, UC_HOOK_CODE,
+                                  test_arm64_hook_round_code_cb, &state,
+                                  code_start, code_start) == UC_ERR_OK;
+            all_ok &= uc_emu_start(uc, code_start, code_start + 8, 0, 0) ==
+                      UC_ERR_OK;
+            all_ok &= uc_hook_del(uc, live_block) == UC_ERR_OK;
+            all_ok &= uc_hook_del(uc, live_code) == UC_ERR_OK;
+        }
+        round_us[round] = test_arm64_now_us() - started;
+        if (round == 0) {
+            memory_after_first = test_arm64_private_bytes();
+        }
+    }
+    memory_after_last = test_arm64_private_bytes();
+
+    TEST_CHECK(all_ok);
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(x0 == 2 * runs);
+    TEST_CHECK(state.block_calls == runs && state.code_calls == runs &&
+               state.deleted_calls == 0);
+    TEST_MSG("x0 %" PRIu64 ", block %zu, code %zu, deleted %zu (runs %zu)",
+             x0, state.block_calls, state.code_calls, state.deleted_calls,
+             runs);
+
+    TEST_CHECK(memory_after_first != 0 &&
+               memory_after_last <=
+                   memory_after_first + TEST_ARM64_HOOK_ROUNDS_MEMORY_SLACK);
+    TEST_MSG("private bytes %zu after the first round, %zu after the last "
+             "(allowed growth %d)",
+             memory_after_first, memory_after_last,
+             TEST_ARM64_HOOK_ROUNDS_MEMORY_SLACK);
+
+    TEST_CHECK(round_us[TEST_ARM64_HOOK_ROUNDS - 1] <=
+               TEST_ARM64_HOOK_ROUNDS_TIME_FACTOR * round_us[0] +
+                   TEST_ARM64_HOOK_ROUNDS_TIME_SLACK_US);
+    for (int round = 0; round < TEST_ARM64_HOOK_ROUNDS; round++) {
+        TEST_MSG("round %d took %" PRIu64 " us", round, round_us[round]);
+    }
+    OK(uc_close(uc));
+}
+
+struct test_arm64_deleted_handle_state {
+    uc_hook self;
+    size_t calls;
+    uc_err del, query, suspend, resume, del_again;
+};
+
+static void test_arm64_delete_self_cb(uc_engine *uc, uint64_t address,
+                                      uint32_t size, void *user_data)
+{
+    struct test_arm64_deleted_handle_state *state = user_data;
+    bool suspended = false;
+
+    if (state->calls++ != 0) {
+        return;
+    }
+    state->del = uc_hook_del(uc, state->self);
+    state->query = uc_hook_is_suspended(uc, state->self, &suspended);
+    state->suspend = uc_hook_suspend(uc, state->self);
+    state->resume = uc_hook_resume(uc, state->self);
+    state->del_again = uc_hook_del(uc, state->self);
+}
+
+static void test_arm64_deleted_hook_handles_stay_rejected(void)
+{
+    uc_engine *uc;
+    const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1;
+    uc_hook idle, replacement;
+    size_t idle_calls = 0, replacement_calls = 0;
+    struct test_arm64_deleted_handle_state self = {0, 0, UC_ERR_ARG,
+                                                   UC_ERR_ARG, UC_ERR_ARG,
+                                                   UC_ERR_ARG, UC_ERR_ARG};
+    bool suspended = true;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+
+    // A suspended hook deleted while no emulation runs.
+    OK(uc_hook_add(uc, &idle, UC_HOOK_CODE, test_arm64_suspended_code_hook_cb,
+                   &idle_calls, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+    TEST_CHECK(idle_calls == 2);
+    OK(uc_hook_suspend(uc, idle));
+    OK(uc_hook_del(uc, idle));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_is_suspended(uc, idle, &suspended));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_suspend(uc, idle));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_resume(uc, idle));
+    OK(uc_hook_del(uc, idle));
+
+    // A new hook, possibly at the freed hook's address, gets a new handle;
+    // the deleted handle neither finds nor controls it.
+    OK(uc_hook_add(uc, &replacement, UC_HOOK_CODE,
+                   test_arm64_suspended_code_hook_cb, &replacement_calls, 1,
+                   0));
+    TEST_CHECK(replacement != idle);
+    uc_assert_err(UC_ERR_HOOK, uc_hook_is_suspended(uc, idle, &suspended));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_suspend(uc, idle));
+    OK(uc_hook_del(uc, idle));
+    OK(uc_hook_is_suspended(uc, replacement, &suspended));
+    TEST_CHECK(!suspended);
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+    TEST_CHECK(idle_calls == 2 && replacement_calls == 2);
+    TEST_MSG("idle %zu, replacement %zu", idle_calls, replacement_calls);
+    OK(uc_hook_del(uc, replacement));
+
+    // A hook deleted by its own callback during a run.
+    OK(uc_hook_add(uc, &self.self, UC_HOOK_CODE, test_arm64_delete_self_cb,
+                   &self, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+    TEST_CHECK(self.calls == 1);
+    TEST_CHECK(self.del == UC_ERR_OK && self.query == UC_ERR_HOOK &&
+               self.suspend == UC_ERR_HOOK && self.resume == UC_ERR_HOOK &&
+               self.del_again == UC_ERR_OK);
+    TEST_MSG("calls %zu, del %d, query %d, suspend %d, resume %d, del %d",
+             self.calls, self.del, self.query, self.suspend, self.resume,
+             self.del_again);
+    uc_assert_err(UC_ERR_HOOK,
+                  uc_hook_is_suspended(uc, self.self, &suspended));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_suspend(uc, self.self));
+    uc_assert_err(UC_ERR_HOOK, uc_hook_resume(uc, self.self));
+    OK(uc_hook_del(uc, self.self));
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+    TEST_CHECK(self.calls == 1);
+    TEST_MSG("calls after the run %zu", self.calls);
+
+    OK(uc_close(uc));
+}
+
+#define TEST_ARM64_NESTED_DELETE_CHILD (code_start + 0x100)
+#define TEST_ARM64_NESTED_DELETE_UNUSED (code_start + 0x800)
+
+struct test_arm64_nested_delete_state {
+    uc_hook parent, neighbor, child, late;
+    size_t parent_calls, neighbor_calls, child_calls, late_calls;
+    uc_err child_run, late_add, child_del[2];
+};
+
+static void test_arm64_nested_delete_late_cb(uc_engine *uc, uint64_t address,
+                                             uint32_t size, void *user_data)
+{
+    ((struct test_arm64_nested_delete_state *)user_data)->late_calls++;
+}
+
+static void test_arm64_nested_delete_parent_cb(uc_engine *uc,
+                                               uint64_t address,
+                                               uint32_t size, void *user_data)
+{
+    struct test_arm64_nested_delete_state *state = user_data;
+
+    state->parent_calls++;
+    if (address != code_start + 4) {
+        return;
+    }
+    // The child deletes this hook and the next one in this dispatch.
+    state->child_run =
+        uc_emu_start(uc, TEST_ARM64_NESTED_DELETE_CHILD,
+                     TEST_ARM64_NESTED_DELETE_CHILD + 8, 0, 0);
+    // New hooks may reuse freed memory: a hook freed too early would be
+    // reached through the stale references of this dispatch and this block.
+    state->late_add = uc_hook_add(
+        uc, &state->late, UC_HOOK_CODE, test_arm64_nested_delete_late_cb,
+        state, TEST_ARM64_NESTED_DELETE_UNUSED,
+        TEST_ARM64_NESTED_DELETE_UNUSED);
+}
+
+static void test_arm64_nested_delete_neighbor_cb(uc_engine *uc,
+                                                 uint64_t address,
+                                                 uint32_t size,
+                                                 void *user_data)
+{
+    ((struct test_arm64_nested_delete_state *)user_data)->neighbor_calls++;
+}
+
+static void test_arm64_nested_delete_child_cb(uc_engine *uc, uint64_t address,
+                                              uint32_t size, void *user_data)
+{
+    struct test_arm64_nested_delete_state *state = user_data;
+
+    if (state->child_calls++ == 0) {
+        state->child_del[0] = uc_hook_del(uc, state->parent);
+        state->child_del[1] = uc_hook_del(uc, state->neighbor);
+    }
+}
+
+static void test_arm64_nested_deleted_hooks_outlive_outer_run(void)
+{
+    uc_engine *uc;
+    const char code[] = TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1
+        TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1;
+    // add x5, x5, #1
+    const char child[] = "\xa5\x04\x00\x91\xa5\x04\x00\x91";
+    struct test_arm64_nested_delete_state state;
+    uint64_t x0 = 0, x5 = 0, pc = 0;
+    bool suspended = false;
+
+    memset(&state, 0, sizeof(state));
+    state.child_run = state.late_add = UC_ERR_ARG;
+    state.child_del[0] = state.child_del[1] = UC_ERR_ARG;
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_mem_write(uc, TEST_ARM64_NESTED_DELETE_CHILD, child,
+                    sizeof(child) - 1));
+    // Three code hooks: every instruction goes through the generic dispatch
+    // loop, which walks the parent and neighbor hooks in order.
+    OK(uc_hook_add(uc, &state.parent, UC_HOOK_CODE,
+                   test_arm64_nested_delete_parent_cb, &state, code_start,
+                   code_start + 12));
+    OK(uc_hook_add(uc, &state.neighbor, UC_HOOK_CODE,
+                   test_arm64_nested_delete_neighbor_cb, &state, code_start,
+                   code_start + 12));
+    OK(uc_hook_add(uc, &state.child, UC_HOOK_CODE,
+                   test_arm64_nested_delete_child_cb, &state,
+                   TEST_ARM64_NESTED_DELETE_CHILD,
+                   TEST_ARM64_NESTED_DELETE_CHILD + 4));
+
+    for (int run = 0; run < 2; run++) {
+        x0 = 0;
+        OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
+        OK(uc_emu_start(uc, code_start, code_start + 16, 0, 0));
+        OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+        OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+        TEST_CHECK_(x0 == 4 && pc == code_start + 16,
+                    "run %d: x0 %" PRIu64 ", pc 0x%" PRIx64, run, x0, pc);
+    }
+    OK(uc_reg_read(uc, UC_ARM64_REG_X5, &x5));
+
+    TEST_CHECK(state.child_run == UC_ERR_OK && state.late_add == UC_ERR_OK &&
+               state.child_del[0] == UC_ERR_OK &&
+               state.child_del[1] == UC_ERR_OK);
+    TEST_MSG("child run %d, late add %d, deletes %d/%d", state.child_run,
+             state.late_add, state.child_del[0], state.child_del[1]);
+    // The parent hook ran at +0 and +4, the neighbor only at +0: the child
+    // deleted it before the dispatch reached it. Neither ran again.
+    TEST_CHECK(state.parent_calls == 2 && state.neighbor_calls == 1 &&
+               state.child_calls == 2 && state.late_calls == 0 && x5 == 2);
+    TEST_MSG("parent %zu, neighbor %zu, child %zu, late %zu, x5 %" PRIu64,
+             state.parent_calls, state.neighbor_calls, state.child_calls,
+             state.late_calls, x5);
+    uc_assert_err(UC_ERR_HOOK,
+                  uc_hook_is_suspended(uc, state.parent, &suspended));
+    uc_assert_err(UC_ERR_HOOK,
+                  uc_hook_is_suspended(uc, state.neighbor, &suspended));
+    OK(uc_hook_is_suspended(uc, state.late, &suspended));
+    TEST_CHECK(!suspended);
+
+    OK(uc_hook_del(uc, state.late));
+    OK(uc_hook_del(uc, state.child));
+    OK(uc_close(uc));
+}
+
+#define TEST_ARM64_STALE_REPLACEMENTS 64
+// b #0x38: from code_start + 8 to code_start + 0x40
+#define TEST_ARM64_B_FORWARD_0X38 "\x0e\x00\x00\x14"
+#define TEST_ARM64_STALE_TAIL (code_start + 0x40)
+
+static void test_arm64_freed_inline_hook_leaves_no_stale_translation(void)
+{
+    uc_engine *uc;
+    // The hooked block branches to a separate block that ends at the exit;
+    // a run invalidates the block ending at its exit, not this one.
+    const char code[] =
+        TEST_ARM64_ADD_X0_1 TEST_ARM64_ADD_X0_1 TEST_ARM64_B_FORWARD_0X38;
+    const char tail[] = TEST_ARM64_ADD_X0_1;
+    uc_hook hook, replacements[TEST_ARM64_STALE_REPLACEMENTS];
+    size_t hook_calls = 0, replacement_calls = 0;
+    uint64_t x0 = 0;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_mem_write(uc, TEST_ARM64_STALE_TAIL, tail, sizeof(tail) - 1));
+    // The only code hook, inlined into the block at code_start. Its range
+    // excludes the block start, so deleting it does not invalidate the block.
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_arm64_suspended_code_hook_cb,
+                   &hook_calls, code_start + 4, code_start + 4));
+    OK(uc_emu_start(uc, code_start, TEST_ARM64_STALE_TAIL + 4, 0, 0));
+    TEST_CHECK(hook_calls == 1);
+    OK(uc_hook_del(uc, hook));
+
+    // New hooks may take the freed hook's memory. Their range is never
+    // executed, so a call can only come from the old translation.
+    for (int i = 0; i < TEST_ARM64_STALE_REPLACEMENTS; i++) {
+        OK(uc_hook_add(uc, &replacements[i], UC_HOOK_CODE,
+                       test_arm64_suspended_code_hook_cb, &replacement_calls,
+                       TEST_ARM64_NESTED_DELETE_UNUSED,
+                       TEST_ARM64_NESTED_DELETE_UNUSED));
+    }
+    OK(uc_emu_start(uc, code_start, TEST_ARM64_STALE_TAIL + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(hook_calls == 1 && replacement_calls == 0 && x0 == 6);
+    TEST_MSG("hook %zu, replacements %zu, x0 %" PRIu64, hook_calls,
+             replacement_calls, x0);
+
+    for (int i = 0; i < TEST_ARM64_STALE_REPLACEMENTS; i++) {
+        OK(uc_hook_del(uc, replacements[i]));
+    }
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm64_until", test_arm64_until},
              {"test_arm64_code_patching", test_arm64_code_patching},
              {"test_arm64_code_patching_count", test_arm64_code_patching_count},
@@ -2900,4 +3318,12 @@ TEST_LIST = {{"test_arm64_until", test_arm64_until},
              {"test_arm64_pc_guarantee", test_arm64_pc_guarantee},
              {"test_arm64_suspended_code_hook_across_tb",
               test_arm64_suspended_code_hook_across_tb},
+             {"test_arm64_hook_add_delete_rounds_stay_bounded",
+              test_arm64_hook_add_delete_rounds_stay_bounded},
+             {"test_arm64_deleted_hook_handles_stay_rejected",
+              test_arm64_deleted_hook_handles_stay_rejected},
+             {"test_arm64_nested_deleted_hooks_outlive_outer_run",
+              test_arm64_nested_deleted_hooks_outlive_outer_run},
+             {"test_arm64_freed_inline_hook_leaves_no_stale_translation",
+              test_arm64_freed_inline_hook_leaves_no_stale_translation},
              {NULL, NULL}};

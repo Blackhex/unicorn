@@ -69,6 +69,7 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
         while (cur) {
             hk = cur->data;
             if (!hk->to_delete) {
+                uc_hook_mark_embedded(puc, hk);
                 tdata = tcg_const_ptr(tcg_ctx, hk);
                 args[3] = tcgv_ptr_temp(tcg_ctx, tdata);
                 puc->add_inline_hook(uc, hk, (void**)args, 4);
@@ -115,10 +116,13 @@ static inline void check_exit_request_after_hook(TCGContext *tcg_ctx)
 
 static inline void gen_uc_traceopcode(TCGContext *tcg_ctx, void* hook, TCGv_i64 arg1, TCGv_i64 arg2, uint32_t size, void *uc, uint64_t pc)
 {
-    TCGv_ptr thook = tcg_const_ptr(tcg_ctx, hook);
+    TCGv_ptr thook;
     TCGv_ptr tuc = tcg_const_ptr(tcg_ctx, uc);
     TCGv_i64 tpc = tcg_const_i64(tcg_ctx, pc);
     TCGv_i32 tsz = tcg_const_i32(tcg_ctx, size);
+
+    uc_hook_mark_embedded((struct uc_struct *)uc, (struct hook *)hook);
+    thook = tcg_const_ptr(tcg_ctx, hook);
 // #if TARGET_LONG_BITS == 32
 //     TCGv_i64 targ1 = temp_tcgv_i64(tcg_ctx, tcgv_i32_temp(tcg_ctx, arg1));
 //     TCGv_i64 targ2 = temp_tcgv_i64(tcg_ctx, tcgv_i32_temp(tcg_ctx, arg2));

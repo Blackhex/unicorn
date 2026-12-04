@@ -1759,6 +1759,7 @@ static TCGLabel *gen_hook_sys(DisasContext *s, uint32_t insn, struct hook *hk)
 
     tcg_skip = tcg_temp_new_i32(tcg_ctx);
     tcg_insn = tcg_const_i32(tcg_ctx, insn);
+    uc_hook_mark_embedded(uc, hk);
     tcg_hk = tcg_const_ptr(tcg_ctx, (void*)hk);
 
     // Sync pc in advance.

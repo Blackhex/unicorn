@@ -32,7 +32,7 @@
 #include "qemu/include/exec/tb-cflags.h"
 #include "qemu-common.h"
 
-static void clear_deleted_hooks(uc_engine *uc);
+static void free_deleted_hooks(uc_engine *uc);
 static uc_err uc_snapshot(uc_engine *uc);
 static uc_err uc_restore_latest_snapshot(uc_engine *uc);
 static uc_err uc_init_engine(struct uc_struct *uc);
@@ -189,24 +189,24 @@ static uc_hook allocate_hook_handle(void)
 
 static struct hook *hook_find_locked(uc_engine *uc, uc_hook handle)
 {
-    struct list_item *cur;
-    struct hook *hook;
-    int i;
-
-    if (handle == 0 || uc->hook_closing) {
+    if (handle == 0 || uc->hook_closing || uc->hook_handles == NULL) {
         return NULL;
     }
 
-    for (i = 0; i < UC_HOOK_MAX; i++) {
-        for (cur = uc->hook[i].head; cur != NULL; cur = cur->next) {
-            hook = (struct hook *)cur->data;
-            if (hook->handle == handle && !hook->to_delete) {
-                return hook;
-            }
-        }
-    }
+    return g_hash_table_lookup(uc->hook_handles,
+                               (gconstpointer)(uintptr_t)handle);
+}
 
-    return NULL;
+// Whether uc_hook_add linked @hook into uc->hook[@i].
+static bool hook_in_list(const struct hook *hook, int i)
+{
+    if (hook->type & UC_HOOK_INSN) {
+        return i == UC_HOOK_INSN_IDX;
+    }
+    if (hook->type & UC_HOOK_TCG_OPCODE) {
+        return i == UC_HOOK_TCG_OPCODE_IDX;
+    }
+    return ((hook->type >> i) & 1) != 0;
 }
 
 static bool hook_claimed_by_current_thread(struct hook *hook)
@@ -269,6 +269,7 @@ bool uc_hook_dispatch_claim(uc_engine *uc, struct hook *hook)
     if (!uc->hook_closing && hook->owner == uc && !hook->to_delete &&
         !hook->suspended) {
         hook->inflight++;
+        uc->hook_inflight++;
         claimed = true;
     }
     hook_state_unlock(uc);
@@ -295,6 +296,8 @@ void uc_hook_dispatch_release(uc_engine *uc, struct hook *hook)
     hook_state_lock(uc);
     assert(hook->inflight > 0);
     hook->inflight--;
+    assert(uc->hook_inflight > 0);
+    uc->hook_inflight--;
     hook_state_unlock(uc);
 }
 
@@ -362,6 +365,12 @@ static void hook_invalidate_region(void *key, void *data, void *opaq)
     uc->uc_invalidate_tb(uc, region->start, region->length);
 }
 
+static void hook_free(struct hook *h)
+{
+    g_hash_table_destroy(h->hooked_regions);
+    free(h);
+}
+
 static void hook_delete(void *data)
 {
     struct hook *h = (struct hook *)data;
@@ -369,8 +378,7 @@ static void hook_delete(void *data)
     h->refs--;
 
     if (h->refs == 0) {
-        g_hash_table_destroy(h->hooked_regions);
-        free(h);
+        hook_free(h);
     }
 }
 
@@ -537,7 +545,7 @@ static uc_err uc_init_engine(uc_engine *uc)
     }
 
     uc->hooks_to_del.delete_fn = hook_delete;
-    uc->retired_hooks.delete_fn = hook_delete;
+    uc->hook_handles = g_hash_table_new(NULL, NULL);
 
     for (int i = 0; i < UC_HOOK_MAX; i++) {
         uc->hook[i].delete_fn = hook_delete;
@@ -861,13 +869,14 @@ uc_err uc_close(uc_engine *uc)
         qemu_vfree(uc->bounce.buffer);
     }
 
-    // free hooks and hook lists
-    clear_deleted_hooks(uc);
+    // free hooks and hook lists; the translation cache is already gone
     hook_state_lock(uc);
     for (i = 0; i < UC_HOOK_MAX; i++) {
         list_clear(&uc->hook[i]);
     }
-    list_clear(&uc->retired_hooks);
+    list_clear(&uc->hooks_to_del);
+    g_hash_table_destroy(uc->hook_handles);
+    uc->hook_handles = NULL;
     hook_state_unlock(uc);
 
     free(uc->mapped_blocks);
@@ -1483,27 +1492,52 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
     }
 }
 
-static void clear_deleted_hooks(uc_engine *uc)
+// Free deleted hooks once nothing can use them: no emulation is active and
+// no hook callback is running, so no dispatch loop walks the hook lists and
+// no TB is executing. A TB may still hold a deleted hook's address; flush the
+// translation cache unless a flush already happened after the latest such
+// translation. A suspend that waits on a deleted hook holds a reference and
+// frees it itself.
+static void free_deleted_hooks(uc_engine *uc)
 {
+    struct list pending;
     struct list_item *cur;
     struct hook *hook;
+    bool flush = false;
     int i;
 
     hook_state_lock(uc);
-    for (cur = uc->hooks_to_del.head;
-         cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
+    if (uc->hooks_to_del.head == NULL || uc->nested_level != 0 ||
+        uc->hook_inflight != 0) {
+        hook_state_unlock(uc);
+        return;
+    }
+    pending = uc->hooks_to_del;
+    uc->hooks_to_del.head = NULL;
+    uc->hooks_to_del.tail = NULL;
+    for (cur = pending.head; cur != NULL; cur = cur->next) {
+        hook = (struct hook *)cur->data;
         assert(hook->to_delete);
-        for (i = 0; i < UC_HOOK_MAX; i++) {
-            if (list_remove(&uc->hook[i], (void *)hook)) {
-                break;
-            }
-        }
-        if (!list_exists(&uc->retired_hooks, hook)) {
-            hook_append(&uc->retired_hooks, hook);
+        if (hook->tb_embedded && hook->tb_embed_flushes == uc->tb_flushes) {
+            flush = true;
         }
     }
+    hook_state_unlock(uc);
 
-    list_clear(&uc->hooks_to_del);
+    if (flush) {
+        uc->tb_flush(uc);
+    }
+
+    hook_state_lock(uc);
+    for (cur = pending.head; cur != NULL; cur = cur->next) {
+        hook = (struct hook *)cur->data;
+        for (i = 0; i < UC_HOOK_MAX; i++) {
+            if (hook_in_list(hook, i)) {
+                list_remove(&uc->hook[i], (void *)hook);
+            }
+        }
+    }
+    list_clear(&pending);
     hook_state_unlock(uc);
 }
 
@@ -1765,9 +1799,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     if (uc->nested_level == 0) {
         uc->emulation_done = true;
 
-        // remove hooks to delete
-        // make sure we delete all hooks at the first level.
-        clear_deleted_hooks(uc);
+        // Free hooks deleted before or during this run.
+        free_deleted_hooks(uc);
 
         restore_jit_state(uc);
     }
@@ -2495,6 +2528,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         }
 
         uc->hooks_count[UC_HOOK_INSN_IDX]++;
+        g_hash_table_insert(uc->hook_handles,
+                            (gpointer)(uintptr_t)hook->handle, hook);
         hook_state_unlock(uc);
         restore_jit_state(uc);
         return UC_ERR_OK;
@@ -2534,6 +2569,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         }
 
         uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX]++;
+        g_hash_table_insert(uc->hook_handles,
+                            (gpointer)(uintptr_t)hook->handle, hook);
         hook_state_unlock(uc);
         restore_jit_state(uc);
         return UC_ERR_OK;
@@ -2569,6 +2606,9 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     // TODO: return an error?
     if (hook->refs == 0) {
         free(hook);
+    } else {
+        g_hash_table_insert(uc->hook_handles,
+                            (gpointer)(uintptr_t)hook->handle, hook);
     }
     hook_state_unlock(uc);
 
@@ -2605,17 +2645,22 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
         return UC_ERR_OK;
     }
 
+    // The handle stops resolving now; the hook stays linked, marked
+    // to_delete, until free_deleted_hooks.
+    g_hash_table_remove(uc->hook_handles, (gconstpointer)(uintptr_t)hh);
     for (i = 0; i < UC_HOOK_MAX; i++) {
-        if (list_exists(&uc->hook[i], (void *)hook)) {
-            g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region,
-                                 uc);
-            g_hash_table_remove_all(hook->hooked_regions);
-            hook->to_delete = true;
+        if (hook_in_list(hook, i)) {
             uc->hooks_count[i]--;
-            hook_append(&uc->hooks_to_del, hook);
         }
     }
+    g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region, uc);
+    g_hash_table_remove_all(hook->hooked_regions);
+    hook->to_delete = true;
+    hook_append(&uc->hooks_to_del, hook);
     hook_state_unlock(uc);
+
+    // Without emulation the hook is freed now (free_deleted_hooks checks).
+    free_deleted_hooks(uc);
 
     restore_jit_state(uc);
     hook_api_end(uc);
@@ -2626,6 +2671,7 @@ UNICORN_EXPORT
 uc_err uc_hook_suspend(uc_engine *uc, uc_hook hh)
 {
     struct hook *hook;
+    struct hook *orphan = NULL;
     uc_err err = UC_ERR_OK;
 
     if (!hook_api_begin(uc)) {
@@ -2656,15 +2702,25 @@ uc_err uc_hook_suspend(uc_engine *uc, uc_hook hh)
         hook->suspended = true;
         while (hook->inflight != 0 && !hook->to_delete &&
                !uc->hook_closing) {
+            // The callback may delete the hook and its run may end, freeing
+            // it, while this waits: hold a reference across the wait.
+            hook->refs++;
             hook_state_unlock(uc);
             usleep(50);
             hook_state_lock(uc);
+            if (--hook->refs == 0) {
+                orphan = hook;
+                break;
+            }
         }
-        if (hook->to_delete || uc->hook_closing) {
+        if (orphan != NULL || hook->to_delete || uc->hook_closing) {
             err = UC_ERR_HOOK;
         }
     }
     hook_state_unlock(uc);
+    if (orphan != NULL) {
+        hook_free(orphan);
+    }
 
     restore_jit_state(uc);
     hook_api_end(uc);

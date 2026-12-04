@@ -1411,6 +1411,8 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
     /* XXX: flush processor icache at this point if cache flush is
        expensive */
     cpu->uc->tcg_ctx->tb_ctx.tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count + 1;
+    // Unicorn: no TB now holds the address of a hook embedded before this.
+    cpu->uc->tb_flushes++;
 
 done:
     mmap_unlock();
